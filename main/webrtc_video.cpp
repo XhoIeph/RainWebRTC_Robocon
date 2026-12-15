@@ -64,6 +64,8 @@ static int                   g_camera_fd = -1;      // Camera fd for V4L2 contro
 static SemaphoreHandle_t     g_peer_open_mutex = NULL;  // serialize esp_peer_open
 static uint32_t              g_video_width = 0;
 static uint32_t              g_video_height = 0;
+// The vendor encoder locks bitrate updates, but not GOP or parameter reads.
+static SemaphoreHandle_t     g_h264_runtime_mutex = NULL;
 
 /* Single frame in flight between the camera callback and encoder task */
 typedef struct {
@@ -678,15 +680,27 @@ static esp_err_t h264_encoder_init(void)
         },
     };
 
+    g_h264_runtime_mutex = xSemaphoreCreateMutex();
+    if (!g_h264_runtime_mutex) {
+        ESP_LOGE(TAG, "H.264 runtime mutex create failed");
+        return ESP_FAIL;
+    }
+
     esp_h264_err_t ret = esp_h264_enc_hw_new(&cfg, &g_h264_enc);
     if (ret != ESP_H264_ERR_OK) {
         ESP_LOGE(TAG, "H.264 encoder create failed: %d", ret);
+        vSemaphoreDelete(g_h264_runtime_mutex);
+        g_h264_runtime_mutex = NULL;
         return ESP_FAIL;
     }
 
     ret = esp_h264_enc_open(g_h264_enc);
     if (ret != ESP_H264_ERR_OK) {
         ESP_LOGE(TAG, "H.264 encoder open failed: %d", ret);
+        esp_h264_enc_del(g_h264_enc);
+        g_h264_enc = NULL;
+        vSemaphoreDelete(g_h264_runtime_mutex);
+        g_h264_runtime_mutex = NULL;
         return ESP_FAIL;
     }
 
@@ -770,7 +784,9 @@ static void encoder_task(void *arg)
             .raw_data = { .buffer = g_h264_out[idx], .len = WEBRTC_H264_MAX_SIZE },
         };
 
+        xSemaphoreTake(g_h264_runtime_mutex, portMAX_DELAY);
         esp_h264_err_t ret = esp_h264_enc_process(g_h264_enc, &in_frame, &out_frame);
+        xSemaphoreGive(g_h264_runtime_mutex);
         // The encoder no longer reads item.yuv_data after process() returns.
         // Release the camera buffer before type checks and network send.
         xSemaphoreGive(g_frame_done_sem);
@@ -1012,13 +1028,6 @@ static esp_err_t encoder_control_post_handler(httpd_req_t *req)
         cJSON_Delete(root); return ESP_OK;
     }
 
-    // Get param handle for runtime control
-    esp_h264_enc_param_hw_handle_t param_hw = NULL;
-    if (g_h264_enc) {
-        esp_h264_enc_hw_get_param_hd(g_h264_enc, &param_hw);
-    }
-    esp_h264_enc_param_handle_t param = (esp_h264_enc_param_handle_t)param_hw;
-
     const char *cmd = cmd_j->valuestring;
     cJSON *resp = cJSON_CreateObject();
     cJSON_AddStringToObject(resp, "cmd", cmd);
@@ -1031,8 +1040,16 @@ static esp_err_t encoder_control_post_handler(httpd_req_t *req)
         int bitrate = (int)(val_j->valuedouble);
         if (bitrate < 500000) bitrate = 500000;
         if (bitrate > 15000000) bitrate = 15000000;
-        if (param) {
-            esp_h264_enc_set_bitrate(param, bitrate);
+        bool applied = false;
+        if (g_h264_enc) {
+            xSemaphoreTake(g_h264_runtime_mutex, portMAX_DELAY);
+            esp_h264_enc_param_hw_handle_t param_hw = NULL;
+            if (esp_h264_enc_hw_get_param_hd(g_h264_enc, &param_hw) == ESP_H264_ERR_OK && param_hw) {
+                applied = esp_h264_enc_set_bitrate((esp_h264_enc_param_handle_t)param_hw, bitrate) == ESP_H264_ERR_OK;
+            }
+            xSemaphoreGive(g_h264_runtime_mutex);
+        }
+        if (applied) {
             cJSON_AddStringToObject(resp, "result", "ok");
             ESP_LOGI(TAG, "Encoder: bitrate set to %d bps", bitrate);
         } else {
@@ -1044,8 +1061,16 @@ static esp_err_t encoder_control_post_handler(httpd_req_t *req)
         int gop = (int)(val_j->valuedouble);
         if (gop < 1) gop = 1;
         if (gop > 255) gop = 255;
-        if (param) {
-            esp_h264_enc_set_gop(param, (uint8_t)gop);
+        bool applied = false;
+        if (g_h264_enc) {
+            xSemaphoreTake(g_h264_runtime_mutex, portMAX_DELAY);
+            esp_h264_enc_param_hw_handle_t param_hw = NULL;
+            if (esp_h264_enc_hw_get_param_hd(g_h264_enc, &param_hw) == ESP_H264_ERR_OK && param_hw) {
+                applied = esp_h264_enc_set_gop((esp_h264_enc_param_handle_t)param_hw, (uint8_t)gop) == ESP_H264_ERR_OK;
+            }
+            xSemaphoreGive(g_h264_runtime_mutex);
+        }
+        if (applied) {
             cJSON_AddStringToObject(resp, "result", "ok");
             ESP_LOGI(TAG, "Encoder: GOP set to %d", gop);
         } else {
@@ -1071,25 +1096,35 @@ static esp_err_t encoder_status_get_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_type(req, "application/json; charset=utf-8");
 
-    cJSON *root = cJSON_CreateObject();
-    if (g_h264_enc) {
+    bool encoder_ready = g_h264_enc != NULL;
+    bool has_params = false;
+    uint32_t bitrate = 0;
+    uint8_t gop = 0;
+    uint8_t fps = 0;
+    uint32_t width = g_video_width;
+    uint32_t height = g_video_height;
+    if (encoder_ready) {
+        xSemaphoreTake(g_h264_runtime_mutex, portMAX_DELAY);
         esp_h264_enc_param_hw_handle_t param_hw = NULL;
-        esp_h264_enc_hw_get_param_hd(g_h264_enc, &param_hw);
-        esp_h264_enc_param_handle_t param = (esp_h264_enc_param_handle_t)param_hw;
-        if (param) {
-            uint32_t bitrate = 0;
-            uint8_t gop = 0, fps = 0;
+        if (esp_h264_enc_hw_get_param_hd(g_h264_enc, &param_hw) == ESP_H264_ERR_OK && param_hw) {
+            esp_h264_enc_param_handle_t param = (esp_h264_enc_param_handle_t)param_hw;
             esp_h264_enc_get_bitrate(param, &bitrate);
             esp_h264_enc_get_gop(param, &gop);
             esp_h264_enc_get_fps(param, &fps);
-            cJSON_AddNumberToObject(root, "bitrate", bitrate);
-            cJSON_AddNumberToObject(root, "gop", gop);
-            cJSON_AddNumberToObject(root, "fps", fps);
-            cJSON_AddNumberToObject(root, "width", (double)g_video_width);
-            cJSON_AddNumberToObject(root, "height", (double)g_video_height);
+            has_params = true;
         }
+        xSemaphoreGive(g_h264_runtime_mutex);
     }
-    cJSON_AddStringToObject(root, "status", g_h264_enc ? "ok" : "no_encoder");
+
+    cJSON *root = cJSON_CreateObject();
+    if (has_params) {
+        cJSON_AddNumberToObject(root, "bitrate", bitrate);
+        cJSON_AddNumberToObject(root, "gop", gop);
+        cJSON_AddNumberToObject(root, "fps", fps);
+        cJSON_AddNumberToObject(root, "width", (double)width);
+        cJSON_AddNumberToObject(root, "height", (double)height);
+    }
+    cJSON_AddStringToObject(root, "status", encoder_ready ? "ok" : "no_encoder");
 
     char *js = cJSON_PrintUnformatted(root);
     if (js) { httpd_resp_sendstr(req, js); free(js); }
