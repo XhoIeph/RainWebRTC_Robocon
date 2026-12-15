@@ -1255,6 +1255,11 @@ var joyX=0;
 var joyY=0;
 var joyActive=false;
 var joySendTimer=null;
+var joyRequestInFlight=false;
+var joyQueuedState=null;
+var joyRequestController=null;
+var joyRequestTimer=null;
+var JOY_REQUEST_TIMEOUT_MS=1000;
 var pointerDriving=false;
 var pressedKeys=new Set();
 var btnState=0;
@@ -1401,11 +1406,43 @@ function stopJoyLoop(){
   if(joySendTimer){ clearInterval(joySendTimer); joySendTimer=null; }
 }
 function sendJoy(){
+  var state={x:joyX,y:joyY,active:joyActive,btn:btnState};
+  if(joyRequestInFlight){
+    joyQueuedState=state;
+    return;
+  }
+  postJoyState(state);
+}
+function finishJoyRequest(controller){
+  if(joyRequestController!==controller) return;
+  if(joyRequestTimer!==null){
+    clearTimeout(joyRequestTimer);
+    joyRequestTimer=null;
+  }
+  joyRequestController=null;
+  joyRequestInFlight=false;
+  if(!joyQueuedState) return;
+  var next=joyQueuedState;
+  joyQueuedState=null;
+  postJoyState(next);
+}
+function postJoyState(state){
+  joyRequestInFlight=true;
+  var controller=new AbortController();
+  joyRequestController=controller;
+  joyRequestTimer=setTimeout(function(){
+    if(joyRequestController!==controller) return;
+    controller.abort();
+    finishJoyRequest(controller);
+  },JOY_REQUEST_TIMEOUT_MS);
   fetch('/joystick',{
     method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({x:joyX,y:joyY,active:joyActive,btn:btnState})
-  }).catch(function(){});
+    body:JSON.stringify(state),
+    signal:controller.signal
+  }).catch(function(){}).then(function(){
+    finishJoyRequest(controller);
+  });
 }
 function releaseJoystick(){
   joyActive=false;

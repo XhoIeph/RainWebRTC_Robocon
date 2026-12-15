@@ -1138,28 +1138,69 @@ static esp_err_t joystick_post_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
     if (req->method == HTTP_OPTIONS) { httpd_resp_send(req, NULL, 0); return ESP_OK; }
 
-    char buf[128] = {};
-    int total = 0;
-    while (total < (int)sizeof(buf) - 1) {
-        int r = httpd_req_recv(req, buf + total, req->content_len - total);
-        if (r <= 0) { if (r == HTTPD_SOCK_ERR_TIMEOUT) continue; break; }
-        total += r;
+    char buf[128];
+    if (req->content_len > sizeof(buf) - 1) {
+        // Returning an error closes the socket so unread bytes cannot become the next request.
+        httpd_resp_send_err(req, HTTPD_413_CONTENT_TOO_LARGE, NULL);
+        return ESP_FAIL;
+    }
+    if (req->content_len == 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"result\":\"bad_json\"}");
+        return ESP_OK;
+    }
+
+    size_t total = 0;
+    while (total < req->content_len) {
+        size_t remaining = req->content_len - total;
+        size_t room = sizeof(buf) - 1 - total;
+        int r = httpd_req_recv(req, buf + total, MIN(remaining, room));
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, NULL);
+            return ESP_FAIL;
+        }
+        if (r <= 0) {
+            return ESP_FAIL;
+        }
+        total += (size_t)r;
     }
     buf[total] = '\0';
 
-    cJSON *root = cJSON_Parse(buf);
-    if (!root) { httpd_resp_sendstr(req, "{\"result\":\"bad_json\"}"); return ESP_OK; }
+    cJSON *root = memchr(buf, '\0', total) ? NULL : cJSON_ParseWithOpts(buf, NULL, true);
+    if (!root) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"result\":\"bad_json\"}");
+        return ESP_OK;
+    }
 
     cJSON *jx = cJSON_GetObjectItem(root, "x");
     cJSON *jy = cJSON_GetObjectItem(root, "y");
     cJSON *ja = cJSON_GetObjectItem(root, "active");
     cJSON *jb = cJSON_GetObjectItem(root, "btn");
-    int x = jx ? jx->valueint : 0;
-    int y = jy ? jy->valueint : 0;
-    int active = ja ? ja->valueint : 0;
-    int btn = jb ? jb->valueint : 0;
+    bool valid = cJSON_GetArraySize(root) == 4 &&
+                 jx && jy && ja && jb &&
+                 cJSON_IsNumber(jx) && cJSON_IsNumber(jy) &&
+                 cJSON_IsBool(ja) && cJSON_IsNumber(jb);
+    if (valid) {
+        valid = jx->valuedouble >= -100.0 && jx->valuedouble <= 100.0 &&
+                jy->valuedouble >= -100.0 && jy->valuedouble <= 100.0 &&
+                (jb->valuedouble == 0.0 || jb->valuedouble == 1.0);
+    }
+    if (!valid) {
+        cJSON_Delete(root);
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"result\":\"bad_fields\"}");
+        return ESP_OK;
+    }
 
-    ESP_LOGI(TAG, "JOY x=%d y=%d active=%d btn=%d", x, y, active, btn);
+    int x = (int)jx->valuedouble;
+    int y = (int)jy->valuedouble;
+    bool active = cJSON_IsTrue(ja);
+    int btn = (int)jb->valuedouble;
+    ESP_LOGD(TAG, "JOY x=%d y=%d active=%d btn=%d", x, y, (int)active, btn);
 
     // Binary packet: [0xAA 0xBB] [btn] [x] [y] [active] [0xCC 0xDD]
     uint8_t pkt[8];
@@ -1167,7 +1208,7 @@ static esp_err_t joystick_post_handler(httpd_req_t *req)
     pkt[2] = (uint8_t)(btn & 1);
     pkt[3] = (int8_t)x;
     pkt[4] = (int8_t)y;
-    pkt[5] = (uint8_t)(active & 1);
+    pkt[5] = (uint8_t)active;
     pkt[6] = 0xCC; pkt[7] = 0xDD;
     uart_write_bytes(UART_NUM_1, pkt, 8);
 
