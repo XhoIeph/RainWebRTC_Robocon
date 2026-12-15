@@ -37,7 +37,7 @@
 #define WEBRTC_DEFAULT_VIDEO_WIDTH   1280
 #define WEBRTC_DEFAULT_VIDEO_HEIGHT   960
 #define WEBRTC_VIDEO_FPS          30          // 30fps � buttery smooth
-#define WEBRTC_VIDEO_GOP          15          // Keyframe every 1s
+#define WEBRTC_VIDEO_GOP          15          // Keyframe every 0.5s at 30 fps
 #define WEBRTC_VIDEO_BITRATE  (6 * 1024 * 1024)  // 6 Mbps � faster WiFi throughput
 #define WEBRTC_VIDEO_QP_MIN       28          // Tighter compression for speed
 #define WEBRTC_VIDEO_QP_MAX       35          // Motion scenes stay clean
@@ -52,7 +52,7 @@ static httpd_handle_t        g_httpd = NULL;
 static QueueHandle_t         g_sse_queue = NULL;
 static std::atomic_bool      g_peer_connected{false};
 static std::atomic_bool      g_need_idr{false};  // Force IDR on new connection
-static bool                  g_sse_connected = false;
+static std::atomic_bool      g_sse_connected{false};
 static bool                  g_sse_stopping = false;
 static httpd_req_t          *g_sse_req = NULL;
 static SemaphoreHandle_t     g_frame_sem = NULL;  // unused � kept for compat
@@ -201,7 +201,7 @@ static void sse_send_task(void *arg)
     }
     httpd_req_async_handler_complete(g_sse_req);
     g_sse_req = NULL;
-    g_sse_connected = false;
+    g_sse_connected.store(false);
     g_sse_stopping = false;
     // Only reset peer if it was NOT yet connected (in negotiation phase)
     // If already streaming, let it continue � SSE is just for signaling
@@ -233,14 +233,14 @@ static esp_err_t sse_get_handler(httpd_req_t *req)
             }
         }
     }
-    ESP_LOGI(TAG, "SSE connect from %s (g_sse_connected=%d)", client_ip, (int)g_sse_connected);
+    ESP_LOGI(TAG, "SSE connect from %s (g_sse_connected=%d)", client_ip, (int)g_sse_connected.load());
 
     httpd_resp_set_type(req, "text/event-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     httpd_resp_set_hdr(req, "Connection", "keep-alive");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
-    if (g_sse_connected) {
+    if (g_sse_connected.load()) {
         sse_send(req, "{\"error\":\"Only one SSE connection allowed\"}");
         httpd_resp_send_chunk(req, NULL, 0);
         return ESP_OK;
@@ -254,7 +254,7 @@ static esp_err_t sse_get_handler(httpd_req_t *req)
     } else {
         sse_send(req, "{\"type\":\"connected\"}");
     }
-    g_sse_connected = true;
+    g_sse_connected.store(true);
     g_sse_stopping = false;
     httpd_req_async_handler_begin(req, &g_sse_req);
 
@@ -482,10 +482,10 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
 
 static void sse_push_json(const char *json)
 {
-    if (g_sse_connected && g_sse_queue) {
+    if (g_sse_connected.load() && g_sse_queue) {
         char *cpy = strdup(json);
-        if (cpy) {
-            xQueueSend(g_sse_queue, &cpy, 0);
+        if (cpy && xQueueSend(g_sse_queue, &cpy, 0) != pdTRUE) {
+            free(cpy);
         }
     }
 }
@@ -582,7 +582,7 @@ static const char *h264_profile_level_id(uint32_t width, uint32_t height)
 
 static int peer_on_msg(esp_peer_msg_t *msg, void *ctx)
 {
-    if (!msg || !g_sse_connected) return 0;
+    if (!msg || !g_sse_connected.load()) return 0;
 
     if (msg->type == ESP_PEER_MSG_TYPE_SDP) {
         // Make a mutable copy for modification
@@ -1144,9 +1144,25 @@ static esp_err_t encoder_control_post_handler(httpd_req_t *req)
     cJSON_AddStringToObject(resp, "cmd", cmd);
 
     if (strcmp(cmd, "force_idr") == 0) {
-        g_need_idr.store(true);
-        cJSON_AddStringToObject(resp, "result", "ok");
-        ESP_LOGI(TAG, "Encoder: forced IDR");
+        bool applied = false;
+        if (g_h264_enc) {
+            xSemaphoreTake(g_h264_runtime_mutex, portMAX_DELAY);
+            esp_h264_enc_param_hw_handle_t param_hw = NULL;
+            if (esp_h264_enc_hw_get_param_hd(g_h264_enc, &param_hw) == ESP_H264_ERR_OK && param_hw) {
+                applied = esp_h264_enc_force_idr((esp_h264_enc_param_handle_t)param_hw) == ESP_H264_ERR_OK;
+                if (applied) {
+                    g_need_idr.store(true);
+                }
+            }
+            xSemaphoreGive(g_h264_runtime_mutex);
+        }
+        if (applied) {
+            cJSON_AddStringToObject(resp, "result", "ok");
+            ESP_LOGI(TAG, "Encoder: forced IDR");
+        } else {
+            cJSON_AddStringToObject(resp, "result", "error");
+            cJSON_AddStringToObject(resp, "msg", "encoder not ready");
+        }
     } else if (strcmp(cmd, "bitrate") == 0 && val_j) {
         int bitrate = (int)(val_j->valuedouble);
         if (bitrate < 500000) bitrate = 500000;

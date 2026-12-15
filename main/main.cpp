@@ -8,7 +8,6 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -94,7 +93,6 @@ static void wifi_ap(void)
 }
 
 #else
-static SemaphoreHandle_t g_sta_ip_got = NULL;
 static char g_sta_ip[16] = "";
 
 static void sta_got_ip_handler(void *arg, esp_event_base_t base,
@@ -103,7 +101,6 @@ static void sta_got_ip_handler(void *arg, esp_event_base_t base,
     ip_event_got_ip_t *evt = (ip_event_got_ip_t *)data;
     esp_ip4addr_ntoa(&evt->ip_info.ip, g_sta_ip, sizeof(g_sta_ip));
     ESP_LOGI(TAG, "STA got IP: %s", g_sta_ip);
-    xSemaphoreGive(g_sta_ip_got);
 }
 
 static void sta_wifi_event_handler(void *arg, esp_event_base_t base,
@@ -126,8 +123,6 @@ static void sta_wifi_event_handler(void *arg, esp_event_base_t base,
 
 static void wifi_init(void)
 {
-    g_sta_ip_got = xSemaphoreCreateBinary();
-
     esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
     esp_netif_dhcpc_stop(sta_netif);
     esp_netif_ip_info_t ip_info;
@@ -161,14 +156,6 @@ static void wifi_init(void)
     ESP_ERROR_CHECK(esp_wifi_start());
     vTaskDelay(pdMS_TO_TICKS(500));  // let C5 WiFi stack settle
     esp_wifi_connect();               // initiate actual connection
-
-    // Block until STA connects (or timeout after 30s)
-    if (xSemaphoreTake(g_sta_ip_got, pdMS_TO_TICKS(30000)) == pdTRUE) {
-        ESP_LOGI(TAG, "WiFi connected, IP: %s", g_sta_ip);
-    } else {
-        ESP_LOGW(TAG, "WiFi STA not connected after 30s; waiting for reconnect events (IP %s)",
-                 g_sta_ip);
-    }
 }
 
 #endif
@@ -243,11 +230,10 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "  2. Open %s", url);
     ESP_LOGI(TAG, "========================================");
 #else
-    snprintf(url, sizeof(url), "http://%s", g_sta_ip);
+    snprintf(url, sizeof(url), "http://%s", BOARD_STA_IP);
     ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "  WebRTC ready! (%s)", BOARD_MODE_NAME);
-    ESP_LOGI(TAG, "  STA IP: %s", g_sta_ip);
-    ESP_LOGI(TAG, "  Open %s in browser", url);
+    ESP_LOGI(TAG, "  WebRTC initialized (%s)", BOARD_MODE_NAME);
+    ESP_LOGI(TAG, "  Page %s is reachable once STA associates with ROBOT_CAM", url);
     ESP_LOGI(TAG, "========================================");
 #endif
 
