@@ -61,7 +61,9 @@ static TaskHandle_t          g_encoder_task = NULL;
 static SemaphoreHandle_t     g_frame_ready_sem = NULL;  // Camera -> encoder: frame published
 static SemaphoreHandle_t     g_frame_done_sem = NULL;   // Encoder -> camera: raw YUV consumed
 static int                   g_camera_fd = -1;      // Camera fd for V4L2 controls
-static SemaphoreHandle_t     g_peer_open_mutex = NULL;  // serialize esp_peer_open
+static SemaphoreHandle_t     g_peer_mutex = NULL;           // guards g_peer + g_peer_active_ops
+static SemaphoreHandle_t     g_peer_lifecycle_mutex = NULL; // serializes peer close/open/replace
+static int                   g_peer_active_ops = 0;
 static uint32_t              g_video_width = 0;
 static uint32_t              g_video_height = 0;
 // The vendor encoder locks bitrate updates, but not GOP or parameter reads.
@@ -86,7 +88,82 @@ static int64_t  g_last_fps_time = 0;
 static int peer_on_state(esp_peer_state_t state, void *ctx);
 static int peer_on_msg(esp_peer_msg_t *msg, void *ctx);
 static int peer_on_video_info(esp_peer_video_stream_info_t *info, void *ctx);
-static esp_err_t webrtc_peer_reopen(void);
+static esp_err_t webrtc_peer_reopen_locked(void);
+
+/* The default esp_peer implementation runs callbacks from esp_peer_main_loop.
+ * Callers hold a reference to the handle for the duration of a peer call;
+ * g_peer_mutex is never held across peer calls, so callbacks cannot self-lock.
+ */
+static esp_peer_handle_t peer_acquire(void)
+{
+    esp_peer_handle_t peer = NULL;
+    if (!g_peer_mutex) {
+        return NULL;
+    }
+    xSemaphoreTake(g_peer_mutex, portMAX_DELAY);
+    if (g_peer) {
+        g_peer_active_ops++;
+        peer = g_peer;
+    }
+    xSemaphoreGive(g_peer_mutex);
+    return peer;
+}
+
+static void peer_release(void)
+{
+    xSemaphoreTake(g_peer_mutex, portMAX_DELAY);
+    configASSERT(g_peer_active_ops > 0);
+    g_peer_active_ops--;
+    xSemaphoreGive(g_peer_mutex);
+}
+
+static bool peer_available(void)
+{
+    if (!g_peer_mutex) {
+        return false;
+    }
+    xSemaphoreTake(g_peer_mutex, portMAX_DELAY);
+    bool available = (g_peer != NULL);
+    xSemaphoreGive(g_peer_mutex);
+    return available;
+}
+
+/* Caller holds g_peer_lifecycle_mutex. Clearing g_peer prevents new users;
+ * the old handle is closed only after every in-flight call has released it.
+ */
+static void peer_retire_current(void)
+{
+    xSemaphoreTake(g_peer_mutex, portMAX_DELAY);
+    esp_peer_handle_t old_peer = g_peer;
+    g_peer = NULL;
+    g_peer_connected.store(false);
+    xSemaphoreGive(g_peer_mutex);
+
+    while (old_peer) {
+        xSemaphoreTake(g_peer_mutex, portMAX_DELAY);
+        int active_ops = g_peer_active_ops;
+        xSemaphoreGive(g_peer_mutex);
+        if (active_ops == 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    g_peer_connected.store(false);
+    if (old_peer) {
+        esp_peer_close(old_peer);
+    }
+}
+
+static void peer_start_connection(void)
+{
+    esp_peer_handle_t peer = peer_acquire();
+    if (!peer) {
+        return;
+    }
+    esp_peer_new_connection(peer);
+    peer_release();
+}
 
 /* ================================================================
  *  SSE (Server-Sent Events) for ESP��Browser signaling
@@ -128,10 +205,14 @@ static void sse_send_task(void *arg)
     g_sse_stopping = false;
     // Only reset peer if it was NOT yet connected (in negotiation phase)
     // If already streaming, let it continue � SSE is just for signaling
-    if (g_peer && !g_peer_connected.load()) {
-        ESP_LOGI(TAG, "SSE disconnected during negotiation, resetting peer");
-        esp_peer_disconnect(g_peer);
-    } else if (g_peer && g_peer_connected.load()) {
+    if (!g_peer_connected.load()) {
+        esp_peer_handle_t peer = peer_acquire();
+        if (peer) {
+            ESP_LOGI(TAG, "SSE disconnected during negotiation, resetting peer");
+            esp_peer_disconnect(peer);
+            peer_release();
+        }
+    } else if (peer_available()) {
         ESP_LOGI(TAG, "SSE disconnected but peer still connected (streaming continues)");
     }
     ESP_LOGI(TAG, "SSE task exited");
@@ -167,7 +248,7 @@ static esp_err_t sse_get_handler(httpd_req_t *req)
 
     // If peer already streaming, tell browser to reuse existing connection
     // If not, tell browser to create a new peer and start negotiation
-    if (g_peer && g_peer_connected.load()) {
+    if (peer_available() && g_peer_connected.load()) {
         sse_send(req, "{\"type\":\"status\",\"state\":\"connected\"}");
         ESP_LOGI(TAG, "SSE client connected, peer already streaming -- reusing");
     } else {
@@ -183,27 +264,26 @@ static esp_err_t sse_get_handler(httpd_req_t *req)
 
     // Start or restart WebRTC when browser connects and peer isn't streaming
     static bool peer_first_connect = true;
-    if (g_peer && !g_peer_connected.load()) {
+    xSemaphoreTake(g_peer_lifecycle_mutex, portMAX_DELAY);
+    if (peer_available() && !g_peer_connected.load()) {
         ESP_LOGI(TAG, "SSE client connected, starting WebRTC negotiation...");
         if (peer_first_connect) {
             // First connection: peer freshly created in webrtc_video_init, use directly
             peer_first_connect = false;
-            esp_peer_new_connection(g_peer);
+            peer_start_connection();
             ESP_LOGI(TAG, "First connection started -- waiting for browser answer...");
         } else {
             // Reconnect: close+reopen to clean stale state
-            esp_peer_close(g_peer);
-            g_peer = NULL;
-            vTaskDelay(pdMS_TO_TICKS(100));
-            if (webrtc_peer_reopen() == ESP_OK) {
+            if (webrtc_peer_reopen_locked() == ESP_OK) {
                 vTaskDelay(pdMS_TO_TICKS(50));
-                esp_peer_new_connection(g_peer);
+                peer_start_connection();
                 ESP_LOGI(TAG, "Reconnect initiated -- waiting for browser answer...");
             } else {
                 ESP_LOGE(TAG, "Peer reopen failed -- will retry on next SSE connect");
             }
         }
     }
+    xSemaphoreGive(g_peer_lifecycle_mutex);
     return ESP_OK;
 }
 
@@ -346,7 +426,11 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
                         cand_msg.type = ESP_PEER_MSG_TYPE_CANDIDATE;
                         cand_msg.data = (uint8_t *)(line + 2); // strip "a="
                         cand_msg.size = strlen(line) - 2;
-                        esp_peer_send_msg(g_peer, &cand_msg);
+                        esp_peer_handle_t peer = peer_acquire();
+                        if (peer) {
+                            esp_peer_send_msg(peer, &cand_msg);
+                            peer_release();
+                        }
                     }
                     line = strtok_r(NULL, "\r\n", &save);
                 }
@@ -366,14 +450,22 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
         msg.size = strlen(cand->valuestring);
         should_send = true;
     } else if (strcmp(type->valuestring, "bye") == 0) {
-        esp_peer_disconnect(g_peer);
+        esp_peer_handle_t peer = peer_acquire();
+        if (peer) {
+            esp_peer_disconnect(peer);
+            peer_release();
+        }
         g_peer_connected.store(false);
     }
 
-    if (should_send && g_peer) {
-        int ret = esp_peer_send_msg(g_peer, &msg);
-        if (ret != ESP_PEER_ERR_NONE) {
-            ESP_LOGW(TAG, "esp_peer_send_msg failed: %d", ret);
+    if (should_send) {
+        esp_peer_handle_t peer = peer_acquire();
+        if (peer) {
+            int ret = esp_peer_send_msg(peer, &msg);
+            peer_release();
+            if (ret != ESP_PEER_ERR_NONE) {
+                ESP_LOGW(TAG, "esp_peer_send_msg failed: %d", ret);
+            }
         }
     }
 
@@ -553,8 +645,10 @@ static void peer_task(void *arg)
 {
     ESP_LOGI(TAG, "Peer task started");
     while (1) {
-        if (g_peer) {
-            esp_peer_main_loop(g_peer);
+        esp_peer_handle_t peer = peer_acquire();
+        if (peer) {
+            esp_peer_main_loop(peer);
+            peer_release();
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -597,9 +691,15 @@ static esp_err_t webrtc_peer_init(void)
         .on_video_info = peer_on_video_info,
     };
 
-    xSemaphoreTake(g_peer_open_mutex, portMAX_DELAY);
-    int ret = esp_peer_open(&cfg, esp_peer_get_default_impl(), &g_peer);
-    xSemaphoreGive(g_peer_open_mutex);
+    esp_peer_handle_t peer = NULL;
+    xSemaphoreTake(g_peer_lifecycle_mutex, portMAX_DELAY);
+    int ret = esp_peer_open(&cfg, esp_peer_get_default_impl(), &peer);
+    if (ret == ESP_PEER_ERR_NONE) {
+        xSemaphoreTake(g_peer_mutex, portMAX_DELAY);
+        g_peer = peer;
+        xSemaphoreGive(g_peer_mutex);
+    }
+    xSemaphoreGive(g_peer_lifecycle_mutex);
     if (ret != ESP_PEER_ERR_NONE) {
         ESP_LOGE(TAG, "esp_peer_open failed: %d", ret);
         return ESP_FAIL;
@@ -608,8 +708,9 @@ static esp_err_t webrtc_peer_init(void)
     // Create peer task on CPU0 (shares core with WiFi/lwIP, priority 12)
     if (xTaskCreatePinnedToCore(peer_task, "webrtc_peer", 8192, NULL, 12, &g_peer_task, 0) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create peer task");
-        esp_peer_close(g_peer);
-        g_peer = NULL;
+        xSemaphoreTake(g_peer_lifecycle_mutex, portMAX_DELAY);
+        peer_retire_current();
+        xSemaphoreGive(g_peer_lifecycle_mutex);
         return ESP_FAIL;
     }
 
@@ -618,7 +719,8 @@ static esp_err_t webrtc_peer_init(void)
 }
 
 /* Re-open peer without creating duplicate task (for auto-reconnect) */
-static esp_err_t webrtc_peer_reopen(void)
+/* Caller holds g_peer_lifecycle_mutex. */
+static esp_err_t webrtc_peer_reopen_locked(void)
 {
     esp_peer_default_cfg_t default_cfg = {
         .agent_recv_timeout = 500,
@@ -648,13 +750,18 @@ static esp_err_t webrtc_peer_reopen(void)
         .on_video_info = peer_on_video_info,
     };
 
-    xSemaphoreTake(g_peer_open_mutex, portMAX_DELAY);
-    int ret = esp_peer_open(&cfg, esp_peer_get_default_impl(), &g_peer);
-    xSemaphoreGive(g_peer_open_mutex);
+    peer_retire_current();
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    esp_peer_handle_t peer = NULL;
+    int ret = esp_peer_open(&cfg, esp_peer_get_default_impl(), &peer);
     if (ret != ESP_PEER_ERR_NONE) {
         ESP_LOGE(TAG, "Peer reopen failed: %d", ret);
         return ESP_FAIL;
     }
+    xSemaphoreTake(g_peer_mutex, portMAX_DELAY);
+    g_peer = peer;
+    xSemaphoreGive(g_peer_mutex);
     ESP_LOGI(TAG, "Peer reopened � existing task will pick it up");
     return ESP_OK;
 }
@@ -811,17 +918,21 @@ static void encoder_task(void *arg)
                 .data = out_frame.raw_data.buffer,
                 .size = (int)out_frame.length,
             };
-            int sr = esp_peer_send_video(g_peer, &vf);
-            if (sr == ESP_PEER_ERR_WOULD_BLOCK) {
-                // Drop silently
-            } else if (sr != ESP_PEER_ERR_NONE) {
-                if (!first_send_logged)
-                    ESP_LOGW(TAG, "Send err: %d", sr);
-            } else if (!first_send_logged) {
-                ESP_LOGI(TAG, "First video frame sent: %d B, type=%s",
-                    (int)out_frame.length,
-                    out_frame.frame_type == ESP_H264_FRAME_TYPE_IDR ? "IDR" : "P");
-                first_send_logged = true;
+            esp_peer_handle_t peer = peer_acquire();
+            if (peer) {
+                int sr = esp_peer_send_video(peer, &vf);
+                peer_release();
+                if (sr == ESP_PEER_ERR_WOULD_BLOCK) {
+                    // Drop silently
+                } else if (sr != ESP_PEER_ERR_NONE) {
+                    if (!first_send_logged)
+                        ESP_LOGW(TAG, "Send err: %d", sr);
+                } else if (!first_send_logged) {
+                    ESP_LOGI(TAG, "First video frame sent: %d B, type=%s",
+                        (int)out_frame.length,
+                        out_frame.frame_type == ESP_H264_FRAME_TYPE_IDR ? "IDR" : "P");
+                    first_send_logged = true;
+                }
             }
         }
 
@@ -1423,10 +1534,17 @@ esp_err_t webrtc_video_init(int camera_fd, uint32_t width, uint32_t height)
         return ESP_FAIL;
     }
 
-    // Mutex to serialize esp_peer_open (shared impl not thread-safe)
-    g_peer_open_mutex = xSemaphoreCreateMutex();
-    if (!g_peer_open_mutex) {
-        ESP_LOGE(TAG, "Peer open mutex create failed");
+    g_peer_mutex = xSemaphoreCreateMutex();
+    if (!g_peer_mutex) {
+        ESP_LOGE(TAG, "Peer mutex create failed");
+        return ESP_FAIL;
+    }
+    // Serialize peer close/open/replace; g_peer_mutex only guards handle refs.
+    g_peer_lifecycle_mutex = xSemaphoreCreateMutex();
+    if (!g_peer_lifecycle_mutex) {
+        ESP_LOGE(TAG, "Peer lifecycle mutex create failed");
+        vSemaphoreDelete(g_peer_mutex);
+        g_peer_mutex = NULL;
         return ESP_FAIL;
     }
 
@@ -1480,8 +1598,10 @@ esp_err_t webrtc_video_init(int camera_fd, uint32_t width, uint32_t height)
 
 void webrtc_start_connection(void)
 {
-    if (g_peer) {
+    esp_peer_handle_t peer = peer_acquire();
+    if (peer) {
         ESP_LOGI(TAG, "Starting new WebRTC connection...");
-        esp_peer_new_connection(g_peer);
+        esp_peer_new_connection(peer);
+        peer_release();
     }
 }

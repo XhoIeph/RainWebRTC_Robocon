@@ -591,11 +591,13 @@ function Cam(id, ip){
   this.pendingCandidates=[];
   this.videoWatch=null;
   this.live=false;
+  this.statusKind='';
   this.retryTimer=null;
   this.connectToken=0;
   var self=this;
 
   this.setSt=function(kind,text){
+    self.statusKind=kind||'';
     var el=$('st'+id);
     if(!el) return;
     el.textContent=text;
@@ -774,10 +776,15 @@ function Cam(id, ip){
       if(watch.track && watch.track.readyState==='ended') return;
       watch.lastFrameAt=Date.now();
       if(self.retryTimer){ clearTimeout(self.retryTimer); self.retryTimer=null; }
-      if(!self.live){
-        self.live=true;
+      var wasLive=self.live;
+      self.live=true;
+      if(!wasLive || self.statusKind!=='ok'){
         self.setSt('ok','在线');
-        log('机位 '+self.id+' 视频已就绪');
+        if(!wasLive){
+          log('机位 '+self.id+' 视频已就绪');
+          fetchCam(self.id);
+          fetchEnc(self.id);
+        }
       }
     }
     function markInterrupted(){
@@ -991,6 +998,9 @@ $('tabB').addEventListener('click',function(){setActiveCam('B');});
 // ── Camera sensor controls ──
 var camCache={A:null,B:null};
 var camFetchState={A:'idle',B:'idle'};
+var camFetchSeq={A:0,B:0};
+var camFetchTimer={A:null,B:null};
+var STATUS_RETRY_MS=4000;
 var debounceTimers={};
 var CAMERA_LABELS={
   exposure:{name:'曝光时间',unit:'×100 µs'}
@@ -1076,24 +1086,36 @@ function applyCameraValue(cam,cid,value){
   if(input){ input.value=value; setRangeFill(input); }
   if(output) output.textContent=String(value);
 }
-async function fetchCam(cam){
+async function fetchCam(cam,quiet){
   var target=cam||activeCam;
-  if(camFetchState[target]!=='ready'){
+  if(camFetchTimer[target]){
+    clearTimeout(camFetchTimer[target]);
+    camFetchTimer[target]=null;
+  }
+  var seq=++camFetchSeq[target];
+  if(!quiet && camFetchState[target]!=='ready'){
     camFetchState[target]='loading';
     if(target===activeCam) renderCameraControls(target);
   }
   try{
-    var response=await fetch(camURL(target,'/camera/status'));
+    var response=await fetch(camURL(target,'/camera/status'),{cache:'no-store'});
     if(!response.ok) throw new Error('HTTP '+response.status);
     var data=await response.json();
     if(!data || !Array.isArray(data.controls)) throw new Error('invalid status');
+    if(seq!==camFetchSeq[target]) return;
     camCache[target]={camera:data.camera||'OV5647',controls:data.controls};
     camFetchState[target]='ready';
     if(target===activeCam) renderCameraControls(target);
   }catch(err){
+    if(seq!==camFetchSeq[target]) return;
+    var wasError=camFetchState[target]==='error';
     camFetchState[target]='error';
-    if(target===activeCam) renderCameraControls(target);
-    log('机位 '+target+' 相机参数读取失败');
+    if(target===activeCam && !(quiet && wasError)) renderCameraControls(target);
+    if(!quiet) log('机位 '+target+' 相机参数读取失败');
+    camFetchTimer[target]=setTimeout(function(){
+      camFetchTimer[target]=null;
+      fetchCam(target,true);
+    },STATUS_RETRY_MS);
   }
 }
 async function postCameraValue(cam,cid,value){
@@ -1111,6 +1133,7 @@ async function postCameraValue(cam,cid,value){
       log('机位 '+cam+' '+cameraLabel(cid).name+'设置未生效：'+resultText(data.result));
       return;
     }
+    camFetchSeq[cam]++;
     if(cached && typeof data.value==='number'){
       cached.value=data.value;
       applyCameraValue(cam,cid,data.value);
@@ -1123,6 +1146,9 @@ async function postCameraValue(cam,cid,value){
 }
 // ── Encoder controls ──
 var encCache={A:{bitrate:6,gop:15},B:{bitrate:6,gop:15}};
+var encFetchSeq={A:0,B:0};
+var encWriteSeq={A:0,B:0};
+var encFetchTimer={A:null,B:null};
 function updateSettingsSummary(){
   $('settingsSummary').textContent='机位 '+activeCam+' · '+$('s_bitrate').value+' Mbps · GOP '+$('s_gop').value;
 }
@@ -1141,19 +1167,30 @@ function renderEncoderState(cam){
 function clamp(value,min,max){
   return Math.max(min,Math.min(max,Number(value)));
 }
-async function fetchEnc(cam){
+async function fetchEnc(cam,quiet){
   var target=cam||activeCam;
+  if(encFetchTimer[target]){
+    clearTimeout(encFetchTimer[target]);
+    encFetchTimer[target]=null;
+  }
+  var seq=++encFetchSeq[target];
   try{
-    var response=await fetch(camURL(target,'/encoder/status'));
+    var response=await fetch(camURL(target,'/encoder/status'),{cache:'no-store'});
     if(!response.ok) throw new Error('HTTP '+response.status);
     var data=await response.json();
     if(data.status!=='ok' || typeof data.bitrate!=='number') throw new Error('encoder unavailable');
+    if(seq!==encFetchSeq[target]) return;
     var bitrate=clamp(Math.round(data.bitrate/1000000),2,15);
     var gop=clamp(Math.round(data.gop),5,60);
     encCache[target]={bitrate:bitrate,gop:gop};
     if(target===activeCam) renderEncoderState(target);
   }catch(err){
-    log('机位 '+target+' 编码器状态读取失败');
+    if(seq!==encFetchSeq[target]) return;
+    if(!quiet) log('机位 '+target+' 编码器状态读取失败');
+    encFetchTimer[target]=setTimeout(function(){
+      encFetchTimer[target]=null;
+      fetchEnc(target,true);
+    },STATUS_RETRY_MS);
   }
 }
 function onEncVal(cmd,value){
@@ -1169,6 +1206,7 @@ function onEncVal(cmd,value){
   },200);
 }
 async function postEncoder(cam,cmd,value){
+  var seq=++encWriteSeq[cam];
   try{
     var response=await fetch(camURL(cam,'/encoder/control'),{
       method:'POST',
@@ -1177,7 +1215,9 @@ async function postEncoder(cam,cmd,value){
     });
     if(!response.ok) throw new Error('HTTP '+response.status);
     var data=await response.json();
+    if(seq!==encWriteSeq[cam]) return;
     if(data.result!=='ok') throw new Error(resultText(data.result));
+    encFetchSeq[cam]++;
     if(cmd==='bitrate' && typeof data.value==='number'){
       encCache[cam].bitrate=clamp(Math.round(data.value/1000000),2,15);
     }else if(cmd==='gop' && typeof data.value==='number'){
@@ -1186,6 +1226,7 @@ async function postEncoder(cam,cmd,value){
     if(cam===activeCam) renderEncoderState(cam);
     log('机位 '+cam+' '+(cmd==='bitrate'?'码率':'关键帧间隔')+'已更新');
   }catch(err){
+    if(seq!==encWriteSeq[cam]) return;
     if(cam===activeCam) renderEncoderState(cam);
     log('机位 '+cam+' 编码设置失败：'+(err.message||'请求失败'));
   }
