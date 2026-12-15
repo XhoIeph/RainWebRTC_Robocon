@@ -59,7 +59,10 @@ idf.py -B build_dual_b -D SDKCONFIG=build_dual_b/sdkconfig `
 
 ```powershell
 Set-Location C5_Router
-idf.py -B ../build_c5_router -D SDKCONFIG=../build_c5_router/sdkconfig `
+idf.py --preview -B ../build_c5_router `
+  -D SDKCONFIG=../build_c5_router/sdkconfig set-target esp32c5
+idf.py --preview -B ../build_c5_router `
+  -D SDKCONFIG=../build_c5_router/sdkconfig `
   -D SDKCONFIG_DEFAULTS=sdkconfig.defaults build
 ```
 
