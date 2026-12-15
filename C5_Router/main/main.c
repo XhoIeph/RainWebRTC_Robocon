@@ -62,7 +62,7 @@ void app_main(void)
 
     wifi_config_t ap_config = {
         .ap = {
-            .ssid = "ROBOT_CAM",
+            .ssid = "ROBOT_CAM_DUAL",
             .password = "",
             .channel = 149,
             .authmode = WIFI_AUTH_OPEN,

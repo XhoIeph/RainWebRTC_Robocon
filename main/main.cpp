@@ -140,7 +140,7 @@ static void wifi_init(void)
 
     wifi_config_t s = {
         .sta = {
-            .ssid = "ROBOT_CAM", .password = "",
+            .ssid = "ROBOT_CAM_DUAL", .password = "",
         },
     };
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -152,7 +152,7 @@ static void wifi_init(void)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                sta_wifi_event_handler, NULL));
 
-    ESP_LOGI(TAG, "WiFi STA connecting to ROBOT_CAM...");
+    ESP_LOGI(TAG, "WiFi STA connecting to ROBOT_CAM_DUAL...");
     ESP_ERROR_CHECK(esp_wifi_start());
     vTaskDelay(pdMS_TO_TICKS(500));  // let C5 WiFi stack settle
     esp_wifi_connect();               // initiate actual connection
@@ -233,7 +233,7 @@ extern "C" void app_main(void)
     snprintf(url, sizeof(url), "http://%s", BOARD_STA_IP);
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "  WebRTC initialized (%s)", BOARD_MODE_NAME);
-    ESP_LOGI(TAG, "  Page %s is reachable once STA associates with ROBOT_CAM", url);
+    ESP_LOGI(TAG, "  Page %s is reachable once STA associates with ROBOT_CAM_DUAL", url);
     ESP_LOGI(TAG, "========================================");
 #endif
 

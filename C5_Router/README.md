@@ -13,7 +13,7 @@ DHCP 地址池在 `main/main.c` 中显式设为 `.4–.9`，避开两块 P4 的�
 
 | 参数 | 值 |
 |---|---|
-| SSID | `ROBOT_CAM` |
+| SSID | `ROBOT_CAM_DUAL` |
 | 密码 | 开放网络 |
 | 信道 | 149（5 GHz） |
 | 国家码 | CN |
@@ -33,4 +33,4 @@ idf.py --preview -B ../build_c5_router `
   -D SDKCONFIG_DEFAULTS=sdkconfig.defaults build
 ```
 
-浏览器连接 `ROBOT_CAM` 后，打开 `http://192.168.4.10` 或 `http://192.168.4.11`。页面固定显示物理机位 A（`.10`）和 B（`.11`），并同时连接本机与另一块板。
+手机或电脑连接 `ROBOT_CAM_DUAL` 后，打开 `http://192.168.4.10` 或 `http://192.168.4.11`。单板固件继续广播 `ROBOT_CAM`，两个拓扑同时上电时不会互相误连。

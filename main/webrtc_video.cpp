@@ -53,8 +53,8 @@ static QueueHandle_t         g_sse_queue = NULL;
 static std::atomic_bool      g_peer_connected{false};
 static std::atomic_bool      g_need_idr{false};  // Force IDR on new connection
 static std::atomic_bool      g_sse_connected{false};
-static bool                  g_sse_stopping = false;
-static httpd_req_t          *g_sse_req = NULL;
+static bool                  g_sse_stopping = false;  // Suppresses queueing during teardown; guarded by g_sse_mutex
+static SemaphoreHandle_t     g_sse_mutex = NULL;
 static SemaphoreHandle_t     g_frame_sem = NULL;  // unused � kept for compat
 static TaskHandle_t          g_peer_task = NULL;
 static TaskHandle_t          g_encoder_task = NULL;
@@ -180,14 +180,24 @@ static int sse_send(httpd_req_t *req, const char *data)
     return ret;
 }
 
+/* Caller holds g_sse_mutex. */
+static void sse_drain_queue(void)
+{
+    char *msg = NULL;
+    while (xQueueReceive(g_sse_queue, &msg, 0) == pdTRUE) {
+        free(msg);
+    }
+}
+
 static void sse_send_task(void *arg)
 {
+    httpd_req_t *req = (httpd_req_t *)arg;
     int64_t last_hb = esp_timer_get_time() / 1000;
-    while (!g_sse_stopping) {
+    for (;;) {
         char *msg = NULL;
         if (xQueueReceive(g_sse_queue, &msg, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (msg) {
-                int ret = sse_send(g_sse_req, msg);
+                int ret = sse_send(req, msg);
                 free(msg);
                 if (ret != ESP_OK) break;
             }
@@ -196,15 +206,20 @@ static void sse_send_task(void *arg)
         int64_t now = esp_timer_get_time() / 1000;
         if (now - last_hb > WEBRTC_SSE_HEARTBEAT_MS) {
             last_hb = now;
-            if (sse_send(g_sse_req, "{\"type\":\"heartbeat\"}") != ESP_OK) break;
+            if (sse_send(req, "{\"type\":\"heartbeat\"}") != ESP_OK) break;
         }
     }
-    httpd_req_async_handler_complete(g_sse_req);
-    g_sse_req = NULL;
-    g_sse_connected.store(false);
-    g_sse_stopping = false;
+
+    xSemaphoreTake(g_sse_mutex, portMAX_DELAY);
+    g_sse_stopping = true;
+    sse_drain_queue();
+    xSemaphoreGive(g_sse_mutex);
+
+    httpd_req_async_handler_complete(req);
+
     // Only reset peer if it was NOT yet connected (in negotiation phase)
     // If already streaming, let it continue � SSE is just for signaling
+    xSemaphoreTake(g_peer_lifecycle_mutex, portMAX_DELAY);
     if (!g_peer_connected.load()) {
         esp_peer_handle_t peer = peer_acquire();
         if (peer) {
@@ -215,6 +230,12 @@ static void sse_send_task(void *arg)
     } else if (peer_available()) {
         ESP_LOGI(TAG, "SSE disconnected but peer still connected (streaming continues)");
     }
+    xSemaphoreGive(g_peer_lifecycle_mutex);
+
+    xSemaphoreTake(g_sse_mutex, portMAX_DELAY);
+    g_sse_connected.store(false);
+    g_sse_stopping = false;
+    xSemaphoreGive(g_sse_mutex);
     ESP_LOGI(TAG, "SSE task exited");
     vTaskDelete(NULL);
 }
@@ -240,26 +261,53 @@ static esp_err_t sse_get_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Connection", "keep-alive");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
+    httpd_req_t *async_req = NULL;
+    xSemaphoreTake(g_sse_mutex, portMAX_DELAY);
     if (g_sse_connected.load()) {
+        xSemaphoreGive(g_sse_mutex);
         sse_send(req, "{\"error\":\"Only one SSE connection allowed\"}");
         httpd_resp_send_chunk(req, NULL, 0);
+        return ESP_OK;
+    }
+    g_sse_connected.store(true);
+    g_sse_stopping = false;
+    sse_drain_queue();
+    xSemaphoreGive(g_sse_mutex);
+
+    esp_err_t async_err = httpd_req_async_handler_begin(req, &async_req);
+    if (async_err != ESP_OK || !async_req) {
+        ESP_LOGE(TAG, "Async request begin failed: %s", esp_err_to_name(async_err));
+        xSemaphoreTake(g_sse_mutex, portMAX_DELAY);
+        g_sse_connected.store(false);
+        xSemaphoreGive(g_sse_mutex);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Async request failed");
         return ESP_OK;
     }
 
     // If peer already streaming, tell browser to reuse existing connection
     // If not, tell browser to create a new peer and start negotiation
     if (peer_available() && g_peer_connected.load()) {
-        sse_send(req, "{\"type\":\"status\",\"state\":\"connected\"}");
+        async_err = sse_send(async_req, "{\"type\":\"status\",\"state\":\"connected\"}");
         ESP_LOGI(TAG, "SSE client connected, peer already streaming -- reusing");
     } else {
-        sse_send(req, "{\"type\":\"connected\"}");
+        async_err = sse_send(async_req, "{\"type\":\"connected\"}");
     }
-    g_sse_connected.store(true);
-    g_sse_stopping = false;
-    httpd_req_async_handler_begin(req, &g_sse_req);
+    if (async_err != ESP_OK) {
+        httpd_req_async_handler_complete(async_req);
+        xSemaphoreTake(g_sse_mutex, portMAX_DELAY);
+        g_sse_connected.store(false);
+        xSemaphoreGive(g_sse_mutex);
+        return ESP_FAIL;
+    }
 
-    if (g_sse_req) {
-        xTaskCreate(sse_send_task, "sse_send", 4096, NULL, 5, NULL);
+    if (xTaskCreate(sse_send_task, "sse_send", 4096, async_req, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create SSE task");
+        httpd_resp_send_chunk(async_req, NULL, 0);
+        httpd_req_async_handler_complete(async_req);
+        xSemaphoreTake(g_sse_mutex, portMAX_DELAY);
+        g_sse_connected.store(false);
+        xSemaphoreGive(g_sse_mutex);
+        return ESP_FAIL;
     }
 
     // Start or restart WebRTC when browser connects and peer isn't streaming
@@ -319,7 +367,11 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
     while (total < req->content_len) {
         int r = httpd_req_recv(req, buf + total, req->content_len - total);
         if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+                httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, NULL);
+                free(buf);
+                return ESP_FAIL;
+            }
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Receive failed");
             free(buf);
             return ESP_FAIL;
@@ -345,6 +397,8 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
 
     esp_peer_msg_t msg = {};
     bool should_send = false;
+    const char *relay_http_status = NULL;
+    const char *relay_error = NULL;
     char *sdp_modified = NULL;  // Modified SDP (mDNS .local ? real IP)
 
     if (strcmp(type->valuestring, "offer") == 0 || strcmp(type->valuestring, "answer") == 0) {
@@ -427,9 +481,18 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
                         cand_msg.data = (uint8_t *)(line + 2); // strip "a="
                         cand_msg.size = strlen(line) - 2;
                         esp_peer_handle_t peer = peer_acquire();
-                        if (peer) {
-                            esp_peer_send_msg(peer, &cand_msg);
-                            peer_release();
+                        if (!peer) {
+                            relay_http_status = "503 Service Unavailable";
+                            relay_error = "Peer unavailable";
+                            break;
+                        }
+                        int ret = esp_peer_send_msg(peer, &cand_msg);
+                        peer_release();
+                        if (ret != ESP_PEER_ERR_NONE) {
+                            ESP_LOGW(TAG, "esp_peer_send_msg candidate failed: %d", ret);
+                            relay_http_status = "500 Internal Server Error";
+                            relay_error = "Candidate relay failed";
+                            break;
                         }
                     }
                     line = strtok_r(NULL, "\r\n", &save);
@@ -456,17 +519,35 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
             peer_release();
         }
         g_peer_connected.store(false);
+    } else {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unsupported message type");
+        cJSON_Delete(root);
+        free(buf);
+        return ESP_OK;
     }
 
-    if (should_send) {
+    if (should_send && relay_http_status == 0) {
         esp_peer_handle_t peer = peer_acquire();
-        if (peer) {
+        if (!peer) {
+            relay_http_status = "503 Service Unavailable";
+            relay_error = "Peer unavailable";
+        } else {
             int ret = esp_peer_send_msg(peer, &msg);
             peer_release();
             if (ret != ESP_PEER_ERR_NONE) {
                 ESP_LOGW(TAG, "esp_peer_send_msg failed: %d", ret);
+                relay_http_status = "500 Internal Server Error";
+                relay_error = "Signaling relay failed";
             }
         }
+    }
+
+    if (relay_http_status != 0) {
+        httpd_resp_send_custom_err(req, relay_http_status, relay_error);
+        cJSON_Delete(root);
+        free(buf);
+        if (sdp_modified) free(sdp_modified);
+        return ESP_OK;
     }
 
     httpd_resp_sendstr(req, "OK");
@@ -482,12 +563,14 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
 
 static void sse_push_json(const char *json)
 {
-    if (g_sse_connected.load() && g_sse_queue) {
+    xSemaphoreTake(g_sse_mutex, portMAX_DELAY);
+    if (g_sse_connected.load() && !g_sse_stopping && g_sse_queue) {
         char *cpy = strdup(json);
         if (cpy && xQueueSend(g_sse_queue, &cpy, 0) != pdTRUE) {
             free(cpy);
         }
     }
+    xSemaphoreGive(g_sse_mutex);
 }
 
 static void sse_push_sdp(const char *sdp)
@@ -1024,16 +1107,21 @@ static esp_err_t camera_control_post_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
-    if (req->content_len > 512) {
+    char buf[512];
+    if (req->content_len > sizeof(buf) - 1) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Too long");
         return ESP_OK;
     }
 
-    char buf[512];
     int total = 0;
     while (total < req->content_len) {
         int r = httpd_req_recv(req, buf + total, req->content_len - total);
-        if (r <= 0) { if (r == HTTPD_SOCK_ERR_TIMEOUT) continue; return ESP_FAIL; }
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+                httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, NULL);
+            }
+            return ESP_FAIL;
+        }
         total += r;
     }
     buf[total] = '\0';
@@ -1115,16 +1203,21 @@ static esp_err_t encoder_control_post_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
-    if (req->content_len > 256) {
+    char buf[256];
+    if (req->content_len > sizeof(buf) - 1) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Too long");
         return ESP_OK;
     }
 
-    char buf[256];
     int total = 0;
     while (total < req->content_len) {
         int r = httpd_req_recv(req, buf + total, req->content_len - total);
-        if (r <= 0) { if (r == HTTPD_SOCK_ERR_TIMEOUT) continue; return ESP_FAIL; }
+        if (r <= 0) {
+            if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+                httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, NULL);
+            }
+            return ESP_FAIL;
+        }
         total += r;
     }
     buf[total] = '\0';
@@ -1547,6 +1640,12 @@ esp_err_t webrtc_video_init(int camera_fd, uint32_t width, uint32_t height)
     g_sse_queue = xQueueCreate(WEBRTC_SSE_QUEUE_LEN, sizeof(char *));
     if (!g_sse_queue) {
         ESP_LOGE(TAG, "SSE queue create failed");
+        return ESP_FAIL;
+    }
+
+    g_sse_mutex = xSemaphoreCreateMutex();
+    if (!g_sse_mutex) {
+        ESP_LOGE(TAG, "SSE mutex create failed");
         return ESP_FAIL;
     }
 
