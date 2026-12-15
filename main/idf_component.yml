@@ -15,3 +15,5 @@ dependencies:
       - if: "target in [esp32p4, esp32h2]"
   espressif/esp_libsrtp:
     version: "^1.0.0"
+  espressif/esp_peer:
+    version: "==1.4.1"

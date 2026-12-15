@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <atomic>
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <errno.h>
@@ -33,14 +34,13 @@
 #define TAG "WEBRTC"
 
 /* ?? Configuration ??????????????????????????????????????????????? */
-#define WEBRTC_VIDEO_WIDTH      1280
-#define WEBRTC_VIDEO_HEIGHT     720         // 16:9 crop from 960p sensor (full H-FOV)
+#define WEBRTC_DEFAULT_VIDEO_WIDTH   1280
+#define WEBRTC_DEFAULT_VIDEO_HEIGHT   960
 #define WEBRTC_VIDEO_FPS          30          // 30fps � buttery smooth
 #define WEBRTC_VIDEO_GOP          15          // Keyframe every 1s
 #define WEBRTC_VIDEO_BITRATE  (6 * 1024 * 1024)  // 6 Mbps � faster WiFi throughput
 #define WEBRTC_VIDEO_QP_MIN       28          // Tighter compression for speed
 #define WEBRTC_VIDEO_QP_MAX       35          // Motion scenes stay clean
-#define WEBRTC_YUV_SIZE       (WEBRTC_VIDEO_WIDTH * WEBRTC_VIDEO_HEIGHT * 3 / 2)
 #define WEBRTC_H264_MAX_SIZE  (2048 * 1024)  // 2MB � IDR frame headroom
 #define WEBRTC_SSE_QUEUE_LEN      16        // Max pending messages in SSE queue (browser signaling)
 #define WEBRTC_SSE_HEARTBEAT_MS  3000       // If no messages sent for this long, send heartbeat to keep connection alive
@@ -50,41 +50,27 @@ static esp_peer_handle_t    g_peer = NULL;
 static esp_h264_enc_handle_t g_h264_enc = NULL;
 static httpd_handle_t        g_httpd = NULL;
 static QueueHandle_t         g_sse_queue = NULL;
-static bool                  g_peer_connected = false;
-static bool                  g_need_idr = false;  // Force IDR on new connection
+static std::atomic_bool      g_peer_connected{false};
+static std::atomic_bool      g_need_idr{false};  // Force IDR on new connection
 static bool                  g_sse_connected = false;
 static bool                  g_sse_stopping = false;
 static httpd_req_t          *g_sse_req = NULL;
 static SemaphoreHandle_t     g_frame_sem = NULL;  // unused � kept for compat
 static TaskHandle_t          g_peer_task = NULL;
 static TaskHandle_t          g_encoder_task = NULL;
-static QueueHandle_t         g_frame_queue = NULL;  // Camera ? Encoder: frame pointers
+static SemaphoreHandle_t     g_frame_ready_sem = NULL;  // Camera -> encoder: frame published
+static SemaphoreHandle_t     g_frame_done_sem = NULL;   // Encoder -> camera: raw YUV consumed
 static int                   g_camera_fd = -1;      // Camera fd for V4L2 controls
-static bool                  g_is_ap_mode = false;   // Set by main.cpp: AP vs STA
-
-/* ?? CAM2 (AP-side relay for STA device) ?? */
-static esp_peer_handle_t    g_peer2 = NULL;
-static bool                  g_peer2_connected = false;
-static bool                  g_need_idr2 = false;
-static QueueHandle_t         g_sse_queue2 = NULL;
-static bool                  g_sse2_connected = false;
-static bool                  g_sse2_stopping = false;
-static httpd_req_t          *g_sse2_req = NULL;
-static TaskHandle_t          g_peer2_task = NULL;
 static SemaphoreHandle_t     g_peer_open_mutex = NULL;  // serialize esp_peer_open
+static uint32_t              g_video_width = 0;
+static uint32_t              g_video_height = 0;
 
-/* UDP push: STA ? AP (192.168.4.1:9999) */
-#define UDP_PUSH_PORT 9999
-static int                   g_udp_push_sock = -1;
-static struct sockaddr_in    g_udp_push_dest = {};
-
-void webrtc_set_ap_mode(bool is_ap) { g_is_ap_mode = is_ap; }
-
-/* Frame info passed through queue */
+/* Single frame in flight between the camera callback and encoder task */
 typedef struct {
     uint8_t  *yuv_data;
     size_t    yuv_len;
 } frame_item_t;
+static frame_item_t g_pending_frame;
 
 /* H.264 output double-buffer (async send safety) */
 static uint8_t              *g_h264_out[2] = {NULL, NULL};
@@ -140,10 +126,10 @@ static void sse_send_task(void *arg)
     g_sse_stopping = false;
     // Only reset peer if it was NOT yet connected (in negotiation phase)
     // If already streaming, let it continue � SSE is just for signaling
-    if (g_peer && !g_peer_connected) {
+    if (g_peer && !g_peer_connected.load()) {
         ESP_LOGI(TAG, "SSE disconnected during negotiation, resetting peer");
         esp_peer_disconnect(g_peer);
-    } else if (g_peer && g_peer_connected) {
+    } else if (g_peer && g_peer_connected.load()) {
         ESP_LOGI(TAG, "SSE disconnected but peer still connected (streaming continues)");
     }
     ESP_LOGI(TAG, "SSE task exited");
@@ -179,7 +165,7 @@ static esp_err_t sse_get_handler(httpd_req_t *req)
 
     // If peer already streaming, tell browser to reuse existing connection
     // If not, tell browser to create a new peer and start negotiation
-    if (g_peer && g_peer_connected) {
+    if (g_peer && g_peer_connected.load()) {
         sse_send(req, "{\"type\":\"status\",\"state\":\"connected\"}");
         ESP_LOGI(TAG, "SSE client connected, peer already streaming -- reusing");
     } else {
@@ -195,7 +181,7 @@ static esp_err_t sse_get_handler(httpd_req_t *req)
 
     // Start or restart WebRTC when browser connects and peer isn't streaming
     static bool peer_first_connect = true;
-    if (g_peer && !g_peer_connected) {
+    if (g_peer && !g_peer_connected.load()) {
         ESP_LOGI(TAG, "SSE client connected, starting WebRTC negotiation...");
         if (peer_first_connect) {
             // First connection: peer freshly created in webrtc_video_init, use directly
@@ -379,7 +365,7 @@ static esp_err_t signal_post_handler(httpd_req_t *req)
         should_send = true;
     } else if (strcmp(type->valuestring, "bye") == 0) {
         esp_peer_disconnect(g_peer);
-        g_peer_connected = false;
+        g_peer_connected.store(false);
     }
 
     if (should_send && g_peer) {
@@ -445,13 +431,13 @@ static int peer_on_state(esp_peer_state_t state, void *ctx)
     ESP_LOGI(TAG, "Peer state: %d", (int)state);
     switch (state) {
     case ESP_PEER_STATE_CONNECTED:
-        g_peer_connected = true;
-        g_need_idr = true;  // Force IDR for new connection decode start
+        g_peer_connected.store(true);
+        g_need_idr.store(true);  // Force IDR for new connection decode start
         ESP_LOGI(TAG, "=== WebRTC CONNECTED - video streaming ===");
         break;
     case ESP_PEER_STATE_DISCONNECTED:
     case ESP_PEER_STATE_CONNECT_FAILED:
-        g_peer_connected = false;
+        g_peer_connected.store(false);
         ESP_LOGI(TAG, "=== WebRTC %s ===",
             state == ESP_PEER_STATE_DISCONNECTED ? "DISCONNECTED" : "CONNECT FAILED");
         // Let browser re-trigger reconnect via SSE � don't auto-reconnect here
@@ -460,6 +446,44 @@ static int peer_on_state(esp_peer_state_t state, void *ctx)
         break;
     }
     return 0;
+}
+
+static const char *h264_profile_level_id(uint32_t width, uint32_t height)
+{
+    static const struct {
+        uint32_t max_mbps;
+        uint32_t max_fs;
+        uint8_t level;
+    } levels[] = {
+        {   11880,   396, 20 },
+        {   19800,   792, 21 },
+        {   20250,  1620, 22 },
+        {   40500,  1620, 30 },
+        {  108000,  3600, 31 },
+        {  216000,  5120, 32 },
+        {  245760,  8192, 41 },
+        {  522240,  8704, 42 },
+        {  589824, 22080, 50 },
+    };
+    uint32_t frame_mbs = ((width + 15) / 16) * ((height + 15) / 16);
+    uint32_t mbps = frame_mbs * WEBRTC_VIDEO_FPS;
+    uint8_t level = 50;
+    for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+        if (mbps <= levels[i].max_mbps && frame_mbs <= levels[i].max_fs) {
+            level = levels[i].level;
+            break;
+        }
+    }
+    static const char hex[] = "0123456789abcdef";
+    static char id[7];
+    id[0] = '4';
+    id[1] = '2';
+    id[2] = 'e';
+    id[3] = '0';
+    id[4] = hex[level >> 4];
+    id[5] = hex[level & 0x0f];
+    id[6] = '\0';
+    return id;
 }
 
 static int peer_on_msg(esp_peer_msg_t *msg, void *ctx)
@@ -471,17 +495,24 @@ static int peer_on_msg(esp_peer_msg_t *msg, void *ctx)
         char *sdp_mod = strndup((char *)msg->data, msg->size);
         if (!sdp_mod) return 0;
 
-        // Replace Main Profile (4d001f) with Constrained Baseline (42e01f)
-        // Also upgrade H.264 level: 42e01f (Lev3.1 max 720p) ? 42e028 (Lev4.0 max 1080p)
-        // Browser decoder reads real 1920�1080 from H.264 SPS in bitstream
+        // Keep SDP's profile-level-id aligned with the encoder's Constrained
+        // Baseline SPS for the actual V4L2 frame size and frame rate.
+        const char *profile_level_id = h264_profile_level_id(g_video_width, g_video_height);
         char *pos = sdp_mod;
         while ((pos = strstr(pos, "profile-level-id=")) != NULL) {
-            if (memcmp(pos + 17, "4d001f", 6) == 0) {
-                memcpy(pos + 17, "42e028", 6);  // Main ? CBP Lev4.0
-            } else if (memcmp(pos + 17, "42e01f", 6) == 0) {
-                memcpy(pos + 17, "42e028", 6);  // CBP Lev3.1 ? Lev4.0
+            char *value = pos + strlen("profile-level-id=");
+            bool is_hex = true;
+            for (int i = 0; i < 6; i++) {
+                char c = value[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                    is_hex = false;
+                    break;
+                }
             }
-            pos += 23;
+            if (is_hex) {
+                memcpy(value, profile_level_id, 6);
+            }
+            pos = value + 6;
         }
 
         // Log full SDP (possibly modified)
@@ -548,8 +579,8 @@ static esp_err_t webrtc_peer_init(void)
         },
         .video_info = {
             .codec = ESP_PEER_VIDEO_CODEC_H264,
-            .width = 1280,
-            .height = 960,
+            .width = (int)g_video_width,
+            .height = (int)g_video_height,
             .fps = WEBRTC_VIDEO_FPS,
         },
         .audio_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,
@@ -602,7 +633,7 @@ static esp_err_t webrtc_peer_reopen(void)
     esp_peer_cfg_t cfg = {
         .role = ESP_PEER_ROLE_CONTROLLING,
         .audio_info = { .codec = ESP_PEER_AUDIO_CODEC_G711A, .sample_rate = 8000, .channel = 1 },
-        .video_info = { .codec = ESP_PEER_VIDEO_CODEC_H264, .width = 1280, .height = 960, .fps = WEBRTC_VIDEO_FPS },
+        .video_info = { .codec = ESP_PEER_VIDEO_CODEC_H264, .width = (int)g_video_width, .height = (int)g_video_height, .fps = WEBRTC_VIDEO_FPS },
         .audio_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,
         .video_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,
         .no_auto_reconnect = true,
@@ -637,8 +668,8 @@ static esp_err_t h264_encoder_init(void)
         .gop = WEBRTC_VIDEO_GOP,
         .fps = WEBRTC_VIDEO_FPS,
         .res = {
-            .width = WEBRTC_VIDEO_WIDTH,
-            .height = WEBRTC_VIDEO_HEIGHT,
+            .width = (uint16_t)g_video_width,
+            .height = (uint16_t)g_video_height,
         },
         .rc = {
             .bitrate = WEBRTC_VIDEO_BITRATE,
@@ -670,8 +701,8 @@ static esp_err_t h264_encoder_init(void)
         }
     }
 
-    ESP_LOGI(TAG, "H.264 encoder ready (%dx%d @%dfps, %dkbps)",
-        WEBRTC_VIDEO_WIDTH, WEBRTC_VIDEO_HEIGHT,
+    ESP_LOGI(TAG, "H.264 encoder ready (%" PRIu32 "x%" PRIu32 " @%dfps, %dkbps)",
+        g_video_width, g_video_height,
         WEBRTC_VIDEO_FPS, (int)(WEBRTC_VIDEO_BITRATE / 1024));
     return ESP_OK;
 }
@@ -680,38 +711,51 @@ static esp_err_t h264_encoder_init(void)
  *  Frame Callback �� called from camera task with YUV420 frame
  * ================================================================ */
 
-/* Frame queue: camera callback ? encoder task */
-#define FRAME_QUEUE_LEN  6  // 6 slots � absorb bursts without dropping
-
-void webrtc_on_yuv_frame(const uint8_t *yuv_data, size_t yuv_len)
+void webrtc_on_yuv_frame(const uint8_t *yuv_data, uint32_t width, uint32_t height, size_t yuv_len)
 {
-    if (!g_frame_queue) return;
+    if (!g_frame_ready_sem || !g_frame_done_sem) return;
+    if (!g_peer_connected.load()) return;
+    if (width != g_video_width || height != g_video_height) {
+        static bool logged_size_mismatch = false;
+        if (!logged_size_mismatch) {
+            ESP_LOGE(TAG, "Camera frame size %" PRIu32 "x%" PRIu32
+                " does not match encoder %" PRIu32 "x%" PRIu32,
+                width, height, g_video_width, g_video_height);
+            logged_size_mismatch = true;
+        }
+        return;
+    }
 
-    // Pass pointer directly � camera's 4 DMA buffers provide enough time
-    // for the encoder task to process before the buffer is reused
-    frame_item_t item = { .yuv_data = (uint8_t *)yuv_data, .yuv_len = yuv_len };
-    xQueueSend(g_frame_queue, &item, 0);  // Non-blocking, drop if full
+    // app_video.c returns the V4L2 buffer to the driver immediately after this
+    // callback returns, so keep the callback blocked until the encoder has
+    // finished reading the raw YUV frame.
+    g_pending_frame.yuv_data = (uint8_t *)yuv_data;
+    g_pending_frame.yuv_len = yuv_len;
+    xSemaphoreGive(g_frame_ready_sem);
+
+    if (xSemaphoreTake(g_frame_done_sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGW(TAG, "Encoder held camera frame for over 1s");
+        // Returning early here would hand the buffer back to V4L2 while the
+        // encoder may still be reading it.
+        xSemaphoreTake(g_frame_done_sem, portMAX_DELAY);
+    }
 }
 
-/* ?? Dedicated encoder task: always encode the latest frame, skip backlog ?? */
+/* Dedicated encoder task: consumes one camera frame at a time */
 static void encoder_task(void *arg)
 {
-    frame_item_t item;
     static bool first_send_logged = false;
 
     while (1) {
-        if (xQueueReceive(g_frame_queue, &item, pdMS_TO_TICKS(10)) != pdTRUE) {
+        if (xSemaphoreTake(g_frame_ready_sem, portMAX_DELAY) != pdTRUE) {
             continue;
         }
+        frame_item_t item = g_pending_frame;
 
-        // Drain queue to get the freshest frame (skip stale backlog)
-        // This prevents cascade slowdown when encoder is slower than camera
-        frame_item_t latest;
-        while (xQueueReceive(g_frame_queue, &latest, 0) == pdTRUE) {
-            item = latest;
+        if (!g_peer_connected.load() || !g_h264_enc || !g_h264_out[0]) {
+            xSemaphoreGive(g_frame_done_sem);
+            continue;
         }
-
-        if (!g_h264_enc || !g_h264_out[0]) continue;
 
         // Double-buffer toggle
         int idx = g_h264_idx;
@@ -727,6 +771,9 @@ static void encoder_task(void *arg)
         };
 
         esp_h264_err_t ret = esp_h264_enc_process(g_h264_enc, &in_frame, &out_frame);
+        // The encoder no longer reads item.yuv_data after process() returns.
+        // Release the camera buffer before type checks and network send.
+        xSemaphoreGive(g_frame_done_sem);
         if (ret != ESP_H264_ERR_OK) {
             if (ret != ESP_H264_ERR_TIMEOUT) {
                 ESP_LOGW(TAG, "H.264 encode error: %d", ret);
@@ -734,16 +781,15 @@ static void encoder_task(void *arg)
             continue;
         }
 
-        // Wait for IDR on new connection (browser can't decode P-frames without reference)
-        if (g_need_idr && out_frame.frame_type != ESP_H264_FRAME_TYPE_IDR) {
-            continue;  // Skip P-frames until IDR arrives
+        // Wait for IDR on new connection (browser cannot decode P-frames without a reference).
+        if (out_frame.frame_type == ESP_H264_FRAME_TYPE_IDR) {
+            g_need_idr.store(false);
+        } else if (g_need_idr.load()) {
+            continue;
         }
-        g_need_idr = false;
-
-        // No frame-size drop � QP 18-28 + 6Mbps bitrate control handles frame sizing naturally
 
         // Send
-        if (g_peer_connected && out_frame.length > 0) {
+        if (g_peer_connected.load() && out_frame.length > 0) {
             esp_peer_video_frame_t vf = {
                 .pts = out_frame.pts,
                 .data = out_frame.raw_data.buffer,
@@ -760,32 +806,6 @@ static void encoder_task(void *arg)
                     (int)out_frame.length,
                     out_frame.frame_type == ESP_H264_FRAME_TYPE_IDR ? "IDR" : "P");
                 first_send_logged = true;
-            }
-        }
-
-        // UDP push disabled � C5 AP handles routing independently
-        if (0 && !g_is_ap_mode && out_frame.length > 0 && (g_frame_count & 1)) {
-            if (g_udp_push_sock < 0) {
-                g_udp_push_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-                if (g_udp_push_sock >= 0) {
-                    g_udp_push_dest.sin_family = AF_INET;
-                    g_udp_push_dest.sin_port = htons(UDP_PUSH_PORT);
-                    inet_pton(AF_INET, "192.168.4.1", &g_udp_push_dest.sin_addr);
-                }
-            }
-            if (g_udp_push_sock >= 0) {
-                // Send with 4-byte header: [uint32_t length]
-                uint32_t hdr = (uint32_t)out_frame.length;
-                struct iovec iov[2] = {
-                    { .iov_base = &hdr, .iov_len = 4 },
-                    { .iov_base = out_frame.raw_data.buffer, .iov_len = out_frame.length },
-                };
-                struct msghdr msg = {};
-                msg.msg_name = &g_udp_push_dest;
-                msg.msg_namelen = sizeof(g_udp_push_dest);
-                msg.msg_iov = iov;
-                msg.msg_iovlen = 2;
-                sendmsg(g_udp_push_sock, &msg, 0);
             }
         }
 
@@ -1004,7 +1024,7 @@ static esp_err_t encoder_control_post_handler(httpd_req_t *req)
     cJSON_AddStringToObject(resp, "cmd", cmd);
 
     if (strcmp(cmd, "force_idr") == 0) {
-        g_need_idr = true;
+        g_need_idr.store(true);
         cJSON_AddStringToObject(resp, "result", "ok");
         ESP_LOGI(TAG, "Encoder: forced IDR");
     } else if (strcmp(cmd, "bitrate") == 0 && val_j) {
@@ -1065,8 +1085,8 @@ static esp_err_t encoder_status_get_handler(httpd_req_t *req)
             cJSON_AddNumberToObject(root, "bitrate", bitrate);
             cJSON_AddNumberToObject(root, "gop", gop);
             cJSON_AddNumberToObject(root, "fps", fps);
-            cJSON_AddNumberToObject(root, "width", WEBRTC_VIDEO_WIDTH);
-            cJSON_AddNumberToObject(root, "height", WEBRTC_VIDEO_HEIGHT);
+            cJSON_AddNumberToObject(root, "width", (double)g_video_width);
+            cJSON_AddNumberToObject(root, "height", (double)g_video_height);
         }
     }
     cJSON_AddStringToObject(root, "status", g_h264_enc ? "ok" : "no_encoder");
@@ -1078,184 +1098,24 @@ static esp_err_t encoder_status_get_handler(httpd_req_t *req)
 }
 
 /* ================================================================
- *  Proxy endpoints for STA device (192.168.4.2)
- *  Device A (AP) proxies all HTTP traffic to Device B (STA)
- *  because ESP-Hosted C5 firmware does NOT support STA-to-STA IP forwarding.
- * ================================================================ */
-
-// Forward decl
-static int proxy_connect_to_sta(void);
-
-#define STA_PROXY_IP   "192.168.4.2"
-#define STA_PROXY_PORT 80
-
-/* POST proxy: forward POST /proxy/sta/signal -> http://192.168.4.2/webrtc/signal */
-static esp_err_t proxy_sta_post_handler(httpd_req_t *req)
-{
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "POST, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
-
-    if (req->method == HTTP_OPTIONS) {
-        httpd_resp_send(req, NULL, 0);
-        return ESP_OK;
-    }
-
-    // Read request body
-    if (req->content_len > 64 * 1024) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Too large");
-        return ESP_OK;
-    }
-    char *body = (char *)malloc(req->content_len + 1);
-    if (!body) return ESP_FAIL;
-    int total = 0;
-    while (total < req->content_len) {
-        int r = httpd_req_recv(req, body + total, req->content_len - total);
-        if (r <= 0) { if (r == HTTPD_SOCK_ERR_TIMEOUT) continue; free(body); return ESP_FAIL; }
-        total += r;
-    }
-    body[total] = '\0';
-
-    // Forward to STA device via proxy helper (with ARP fix + retry)
-    int sock = proxy_connect_to_sta();
-    if (sock < 0) { free(body); httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "STA unreachable"); return ESP_OK; }
-
-    // Build HTTP POST request
-    char hdr[1024];
-    int hdr_len = snprintf(hdr, sizeof(hdr),
-        "POST /webrtc/signal HTTP/1.0\r\n"
-        "Host: %s\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n\r\n",
-        STA_PROXY_IP, total);
-    send(sock, hdr, hdr_len, 0);
-    send(sock, body, total, 0);
-    free(body);
-
-    // Read response headers
-    char resp_buf[4096];
-    int resp_total = 0;
-    while (resp_total < (int)sizeof(resp_buf) - 1) {
-        int r = recv(sock, resp_buf + resp_total, sizeof(resp_buf) - 1 - resp_total, 0);
-        if (r <= 0) break;
-        resp_total += r;
-    }
-    resp_buf[resp_total] = '\0';
-    close(sock);
-
-    // Find body after \r\n\r\n
-    char *body_start = strstr(resp_buf, "\r\n\r\n");
-    if (body_start) {
-        body_start += 4;
-        httpd_resp_send(req, body_start, resp_total - (body_start - resp_buf));
-    } else {
-        httpd_resp_sendstr(req, "{}");
-    }
-    return ESP_OK;
-}
-
-/* Helper: connect to STA device with retry */
-static int proxy_connect_to_sta(void)
-{
-    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock < 0) return -1;
-
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in sta_addr = {};
-    sta_addr.sin_family = AF_INET;
-    sta_addr.sin_port = htons(STA_PROXY_PORT);
-    inet_pton(AF_INET, STA_PROXY_IP, &sta_addr.sin_addr);
-
-    // Retry up to 5 times with increasing delay
-    for (int retry = 0; retry < 5; retry++) {
-        if (connect(sock, (struct sockaddr *)&sta_addr, sizeof(sta_addr)) == 0) {
-            return sock;
-        }
-        ESP_LOGW(TAG, "STA connect retry %d/5: errno=%d", retry + 1, errno);
-        vTaskDelay(pdMS_TO_TICKS(500 + retry * 200));
-        // New socket each retry
-        if (retry < 4) {
-            close(sock);
-            sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (sock < 0) return -1;
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        }
-    }
-    ESP_LOGE(TAG, "STA connect FAILED after 5 retries: errno=%d", errno);
-    close(sock);
-    return -1;
-}
-
-static esp_err_t proxy_sta_sse_get_handler(httpd_req_t *req)
-{
-    httpd_resp_set_type(req, "text/event-stream");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    httpd_resp_set_hdr(req, "Connection", "keep-alive");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-    int sock = proxy_connect_to_sta();
-    if (sock < 0) {
-        httpd_resp_sendstr(req, "data: {\"error\":\"sta_unreachable\"}\n\n");
-        return ESP_OK;
-    }
-
-    // Send SSE request
-    const char *req_str = "GET /webrtc/signal HTTP/1.0\r\nHost: 192.168.4.2\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n";
-    send(sock, req_str, strlen(req_str), 0);
-
-    // Relay SSE events
-    char buf[4096];
-    int chunk_start = 0;
-    int received = 0;
-    for (int i = 0; i < 6000; i++) {  // max ~10 minutes
-        int r = recv(sock, buf + received, sizeof(buf) - 1 - received, 0);
-        if (r <= 0) break;
-        received += r;
-        buf[received] = '\0';
-
-        // Send each complete line
-        char *line_start = buf + chunk_start;
-        char *p = line_start;
-        while (p < buf + received) {
-            if (*p == '\n') {
-                *p = '\0';
-                httpd_resp_send_chunk(req, line_start, strlen(line_start));
-                httpd_resp_send_chunk(req, "\n", 1);
-                line_start = p + 1;
-            }
-            p++;
-        }
-        // Keep unprocessed remainder
-        if (line_start > buf) {
-            int remain = (buf + received) - line_start;
-            if (remain > 0) memmove(buf, line_start, remain);
-            received = remain;
-        } else {
-            received = 0;
-        }
-        chunk_start = 0;
-    }
-
-    close(sock);
-    httpd_resp_send_chunk(req, NULL, 0);
-    return ESP_OK;
-}
-
-/* ================================================================
  *  HTTP Server Setup
  * ================================================================ */
 
-// Forward declarations for CAM2 & proxy
-static int proxy_connect_to_sta(void);
-static esp_err_t cam2_sse_get_handler(httpd_req_t *req);
-static esp_err_t cam2_signal_post_handler(httpd_req_t *req);
-static esp_err_t cam2_peer_init(void);
-static void udp_relay_task(void *arg);
+static esp_err_t board_config_get_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+#if CONFIG_RAINBOT_BOARD_SINGLE
+    httpd_resp_sendstr(req, "{\"mode\":\"single\",\"local\":\"A\",\"peer\":\"\",\"peerId\":\"\"}");
+#elif CONFIG_RAINBOT_BOARD_DUAL_A
+    httpd_resp_sendstr(req, "{\"mode\":\"dual\",\"local\":\"A\",\"peer\":\"192.168.4.11\",\"peerId\":\"B\"}");
+#elif CONFIG_RAINBOT_BOARD_DUAL_B
+    httpd_resp_sendstr(req, "{\"mode\":\"dual\",\"local\":\"B\",\"peer\":\"192.168.4.10\",\"peerId\":\"A\"}");
+#else
+#error "Select a RainBotRTC board mode in menuconfig"
+#endif
+    return ESP_OK;
+}
 
 // Serve the embedded WebRTC test HTML page
 static esp_err_t html_get_handler(httpd_req_t *req)
@@ -1264,7 +1124,8 @@ static esp_err_t html_get_handler(httpd_req_t *req)
     extern const unsigned char webrtc_test_html_end[] asm("_binary_webrtc_test_html_end");
     const size_t webrtc_test_html_size = (webrtc_test_html_end - webrtc_test_html_start);
 
-    httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_send(req, (const char *)webrtc_test_html_start, webrtc_test_html_size);
     return ESP_OK;
 }
@@ -1318,7 +1179,7 @@ static esp_err_t joystick_post_handler(httpd_req_t *req)
 static esp_err_t webrtc_http_init(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 20;  // + CAM2 + proxy
+    config.max_uri_handlers = 16;
     config.stack_size = 7168;
     config.lru_purge_enable = true;
 
@@ -1422,55 +1283,12 @@ static esp_err_t webrtc_http_init(void)
     };
     httpd_register_uri_handler(g_httpd, &enc_status_uri);
 
-    // ?? STA Proxy endpoints (device A ? device B relay) ??
-    // POST /proxy/sta/signal
-    httpd_uri_t proxy_post_uri = {
-        .uri = "/proxy/sta/signal",
-        .method = HTTP_POST,
-        .handler = proxy_sta_post_handler,
-    };
-    httpd_register_uri_handler(g_httpd, &proxy_post_uri);
-
-    // OPTIONS /proxy/sta/signal (CORS)
-    httpd_uri_t proxy_post_opt_uri = {
-        .uri = "/proxy/sta/signal",
-        .method = HTTP_OPTIONS,
-        .handler = proxy_sta_post_handler,
-    };
-    httpd_register_uri_handler(g_httpd, &proxy_post_opt_uri);
-
-    // GET /proxy/sta/signal (SSE relay)
-    httpd_uri_t proxy_sse_uri = {
-        .uri = "/proxy/sta/signal",
+    httpd_uri_t board_config_uri = {
+        .uri = "/board/config",
         .method = HTTP_GET,
-        .handler = proxy_sta_sse_get_handler,
+        .handler = board_config_get_handler,
     };
-    httpd_register_uri_handler(g_httpd, &proxy_sse_uri);
-
-    // ?? CAM2 endpoints (camera B via UDP relay) ??
-    // GET /cam2/signal (SSE)
-    httpd_uri_t cam2_sse_uri = {
-        .uri = "/cam2/signal",
-        .method = HTTP_GET,
-        .handler = cam2_sse_get_handler,
-    };
-    httpd_register_uri_handler(g_httpd, &cam2_sse_uri);
-
-    // POST /cam2/signal
-    httpd_uri_t cam2_post_uri = {
-        .uri = "/cam2/signal",
-        .method = HTTP_POST,
-        .handler = cam2_signal_post_handler,
-    };
-    httpd_register_uri_handler(g_httpd, &cam2_post_uri);
-
-    // OPTIONS /cam2/signal (CORS)
-    httpd_uri_t cam2_opt_uri = {
-        .uri = "/cam2/signal",
-        .method = HTTP_OPTIONS,
-        .handler = cam2_signal_post_handler,
-    };
-    httpd_register_uri_handler(g_httpd, &cam2_opt_uri);
+    httpd_register_uri_handler(g_httpd, &board_config_uri);
 
     // Joystick endpoint
     httpd_uri_t joystick_uri = {
@@ -1490,9 +1308,16 @@ static esp_err_t webrtc_http_init(void)
  *  Public Init Function  (camera_fd for V4L2 exposure/gain control)
  * ================================================================ */
 
-esp_err_t webrtc_video_init(int camera_fd)
+esp_err_t webrtc_video_init(int camera_fd, uint32_t width, uint32_t height)
 {
     ESP_LOGI(TAG, "=== WebRTC Video Init ===");
+    if (width == 0 || height == 0 || width > UINT16_MAX || height > UINT16_MAX) {
+        ESP_LOGE(TAG, "Invalid camera frame size %" PRIu32 "x%" PRIu32, width, height);
+        return ESP_FAIL;
+    }
+    g_video_width = width;
+    g_video_height = height;
+    ESP_LOGI(TAG, "Video format: %" PRIu32 "x%" PRIu32 " YUV420", g_video_width, g_video_height);
 
     // Store camera fd for exposure/gain V4L2 controls
     g_camera_fd = camera_fd;
@@ -1529,13 +1354,6 @@ esp_err_t webrtc_video_init(int camera_fd)
         return ESP_FAIL;
     }
 
-    // Create CAM2 SSE message queue (for browser ? CAM2 peer signaling)
-    g_sse_queue2 = xQueueCreate(WEBRTC_SSE_QUEUE_LEN, sizeof(char *));
-    if (!g_sse_queue2) {
-        ESP_LOGE(TAG, "SSE2 queue create failed");
-        return ESP_FAIL;
-    }
-
     // Initialize WebRTC peer FIRST (needs fresh PSRAM before encoder's internal alloc)
     if (webrtc_peer_init() != ESP_OK) {
         ESP_LOGE(TAG, "Peer init failed");
@@ -1548,10 +1366,19 @@ esp_err_t webrtc_video_init(int camera_fd)
         return ESP_FAIL;
     }
 
-    // Create frame queue & encoder task (decoupled from camera callback)
-    g_frame_queue = xQueueCreate(FRAME_QUEUE_LEN, sizeof(frame_item_t));
-    if (!g_frame_queue) {
-        ESP_LOGE(TAG, "Frame queue create failed");
+    // Single in-flight frame handshake between camera callback and encoder
+    g_frame_ready_sem = xSemaphoreCreateBinary();
+    g_frame_done_sem = xSemaphoreCreateBinary();
+    if (!g_frame_ready_sem || !g_frame_done_sem) {
+        ESP_LOGE(TAG, "Frame semaphore create failed");
+        if (g_frame_ready_sem) {
+            vSemaphoreDelete(g_frame_ready_sem);
+            g_frame_ready_sem = NULL;
+        }
+        if (g_frame_done_sem) {
+            vSemaphoreDelete(g_frame_done_sem);
+            g_frame_done_sem = NULL;
+        }
         return ESP_FAIL;
     }
     // Encoder on CPU1 (isolated from WiFi/peer), priority 15 (highest, no preemption)
@@ -1568,12 +1395,6 @@ esp_err_t webrtc_video_init(int camera_fd)
 
     ESP_LOGI(TAG, "=== WebRTC HTTP signaling ready (check main for IP) ===");
 
-    // CAM2: UDP relay listener receives H.264 from STA, forwards via CAM2 peer
-    if (g_is_ap_mode) {
-        xTaskCreatePinnedToCore(udp_relay_task, "udp_relay", 8192, NULL, 12, NULL, 0);
-        ESP_LOGI(TAG, "UDP relay listening on :%d (CAM2 active)", UDP_PUSH_PORT);
-    }
-
     return ESP_OK;
 }
 
@@ -1587,275 +1408,4 @@ void webrtc_start_connection(void)
         ESP_LOGI(TAG, "Starting new WebRTC connection...");
         esp_peer_new_connection(g_peer);
     }
-}
-
-/* ================================================================
- *  Second Peer (CAM2): relays STA device's H.264 via UDP to browser
- * ================================================================ */
-
-// ?? CAM2 SSE helpers ??
-static int sse2_send(const char *data)
-{
-    if (!g_sse2_req || !g_sse2_connected) return -1;
-    int len = strlen(data) + strlen("data: ") + strlen("\n\n") + 1;
-    char *buf = (char *)malloc(len);
-    if (!buf) return -1;
-    len = snprintf(buf, len, "data: %s\n\n", data);
-    int ret = httpd_resp_send_chunk(g_sse2_req, buf, len);
-    free(buf);
-    return ret;
-}
-
-static void sse2_push_json(const char *json)
-{
-    if (g_sse2_connected && g_sse_queue2) {
-        char *cpy = strdup(json);
-        if (cpy) xQueueSend(g_sse_queue2, &cpy, 0);
-    }
-}
-
-static void sse2_push_sdp(const char *sdp) {
-    cJSON *r = cJSON_CreateObject();
-    cJSON_AddStringToObject(r, "type", "offer");
-    cJSON_AddStringToObject(r, "sdp", sdp);
-    char *j = cJSON_PrintUnformatted(r);
-    if (j) { sse2_push_json(j); free(j); }
-    cJSON_Delete(r);
-}
-
-static void sse2_push_candidate(const char *c) {
-    cJSON *r = cJSON_CreateObject();
-    cJSON_AddStringToObject(r, "type", "candidate");
-    cJSON_AddStringToObject(r, "candidate", c);
-    char *j = cJSON_PrintUnformatted(r);
-    if (j) { sse2_push_json(j); free(j); }
-    cJSON_Delete(r);
-}
-
-static void sse2_send_task(void *arg)
-{
-    int64_t last_hb = esp_timer_get_time() / 1000;
-    while (!g_sse2_stopping) {
-        char *msg = NULL;
-        if (xQueueReceive(g_sse_queue2, &msg, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (msg) { sse2_send(msg); free(msg); }
-        }
-        int64_t now = esp_timer_get_time() / 1000;
-        if (now - last_hb > WEBRTC_SSE_HEARTBEAT_MS) {
-            last_hb = now;
-            sse2_send("{\"type\":\"heartbeat\"}");
-        }
-    }
-    httpd_req_async_handler_complete(g_sse2_req);
-    g_sse2_req = NULL;
-    g_sse2_connected = false;
-    g_sse2_stopping = false;
-    vTaskDelete(NULL);
-}
-
-// ?? CAM2 callbacks ??
-static int peer2_on_state(esp_peer_state_t state, void *ctx)
-{
-    ESP_LOGI(TAG, "CAM2 Peer state: %d", (int)state);
-    if (state == ESP_PEER_STATE_CONNECTED) {
-        g_peer2_connected = true;
-        g_need_idr2 = true;
-        ESP_LOGI(TAG, "=== CAM2 CONNECTED ===");
-    } else if (state == ESP_PEER_STATE_DISCONNECTED || state == ESP_PEER_STATE_CONNECT_FAILED) {
-        g_peer2_connected = false;
-    }
-    return 0;
-}
-
-static int peer2_on_msg(esp_peer_msg_t *msg, void *ctx)
-{
-    if (!msg || !g_sse2_connected) return 0;
-    if (msg->type == ESP_PEER_MSG_TYPE_SDP) {
-        char *s = strndup((char *)msg->data, msg->size);
-        if (s) { sse2_push_sdp(s); free(s); }
-    } else if (msg->type == ESP_PEER_MSG_TYPE_CANDIDATE) {
-        sse2_push_candidate((char *)msg->data);
-    }
-    return 0;
-}
-
-static int peer2_on_video_info(esp_peer_video_stream_info_t *info, void *ctx) { return 0; }
-
-// ?? CAM2 SSE handler: GET /cam2/signal ??
-static esp_err_t cam2_sse_get_handler(httpd_req_t *req)
-{
-    httpd_resp_set_type(req, "text/event-stream");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    httpd_resp_set_hdr(req, "Connection", "keep-alive");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-    if (g_sse2_connected) {
-        sse2_send("{\"error\":\"CAM2 busy\"}");
-        httpd_resp_send_chunk(req, NULL, 0);
-        return ESP_OK;
-    }
-
-    if (g_peer2 && g_peer2_connected) {
-        sse2_send("{\"type\":\"status\",\"state\":\"connected\"}");
-    } else {
-        // Lazy init CAM2 peer on first browser connection
-        if (!g_peer2 && cam2_peer_init() != ESP_OK) {
-            sse2_send("{\"error\":\"cam2_init_fail\"}");
-            httpd_resp_send_chunk(req, NULL, 0);
-            return ESP_OK;
-        }
-        sse2_send("{\"type\":\"connected\"}");
-    }
-    g_sse2_connected = true;
-    g_sse2_stopping = false;
-    httpd_req_async_handler_begin(req, &g_sse2_req);
-    if (g_sse2_req) xTaskCreate(sse2_send_task, "sse2_send", 4096, NULL, 5, NULL);
-
-    if (g_peer2 && !g_peer2_connected) {
-        esp_peer_new_connection(g_peer2);
-        ESP_LOGI(TAG, "CAM2: new connection initiated");
-    }
-    return ESP_OK;
-}
-
-// ?? CAM2 POST handler: POST /cam2/signal ??
-static esp_err_t cam2_signal_post_handler(httpd_req_t *req)
-{
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "POST, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
-    if (req->method == HTTP_OPTIONS) { httpd_resp_send(req, NULL, 0); return ESP_OK; }
-
-    if (req->content_len > 16 * 1024) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Too long"); return ESP_OK; }
-    char *buf = (char *)malloc(req->content_len + 1);
-    if (!buf) return ESP_FAIL;
-    int total = 0;
-    while (total < req->content_len) {
-        int r = httpd_req_recv(req, buf + total, req->content_len - total);
-        if (r <= 0) { if (r == HTTPD_SOCK_ERR_TIMEOUT) continue; free(buf); return ESP_FAIL; }
-        total += r;
-    }
-    buf[total] = '\0';
-
-    cJSON *root = cJSON_Parse(buf);
-    if (!root) { free(buf); return ESP_OK; }
-    cJSON *type = cJSON_GetObjectItem(root, "type");
-    if (!type || !type->valuestring) { cJSON_Delete(root); free(buf); return ESP_OK; }
-
-    if (strcmp(type->valuestring, "answer") == 0) {
-        cJSON *sdp_j = cJSON_GetObjectItem(root, "sdp");
-        if (sdp_j && sdp_j->valuestring) {
-            esp_peer_msg_t m = { .type = ESP_PEER_MSG_TYPE_SDP, .data = (uint8_t *)sdp_j->valuestring, .size = (int)strlen(sdp_j->valuestring) };
-            if (g_peer2) esp_peer_send_msg(g_peer2, &m);
-        }
-    } else if (strcmp(type->valuestring, "candidate") == 0) {
-        cJSON *cand_j = cJSON_GetObjectItem(root, "candidate");
-        if (cand_j && cand_j->valuestring) {
-            esp_peer_msg_t m = { .type = ESP_PEER_MSG_TYPE_CANDIDATE, .data = (uint8_t *)cand_j->valuestring, .size = (int)strlen(cand_j->valuestring) };
-            if (g_peer2) esp_peer_send_msg(g_peer2, &m);
-        }
-    }
-    httpd_resp_sendstr(req, "OK");
-    cJSON_Delete(root); free(buf);
-    return ESP_OK;
-}
-
-// ?? CAM2 peer task ??
-static void peer2_task(void *arg) {
-    while (1) { if (g_peer2) esp_peer_main_loop(g_peer2); vTaskDelay(pdMS_TO_TICKS(10)); }
-}
-
-// ?? CAM2 peer init ??
-static esp_err_t cam2_peer_init(void)
-{
-    esp_peer_default_cfg_t extra = {};
-    extra.agent_recv_timeout = 1000;
-    extra.rtp_cfg.send_pool_size = 64 * 1024;
-    extra.rtp_cfg.send_queue_num = 32;
-    extra.alive_binding_retries = 10;
-    extra.ice_use_lite_mode = true;
-
-    esp_peer_cfg_t cfg = {
-        .role = ESP_PEER_ROLE_CONTROLLING,
-        .audio_info = { .codec = ESP_PEER_AUDIO_CODEC_G711A, .sample_rate = 8000, .channel = 1 },
-        .video_info = { .codec = ESP_PEER_VIDEO_CODEC_H264, .width = WEBRTC_VIDEO_WIDTH, .height = WEBRTC_VIDEO_HEIGHT, .fps = WEBRTC_VIDEO_FPS },
-        .audio_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,
-        .video_dir = ESP_PEER_MEDIA_DIR_SEND_ONLY,
-        .no_auto_reconnect = true,
-        .enable_data_channel = false,
-        .extra_cfg = &extra, .extra_size = sizeof(extra), .ctx = NULL,
-        .on_state = peer2_on_state, .on_msg = peer2_on_msg, .on_video_info = peer2_on_video_info,
-    };
-    xSemaphoreTake(g_peer_open_mutex, portMAX_DELAY);
-    int ret = esp_peer_open(&cfg, esp_peer_get_default_impl(), &g_peer2);
-    xSemaphoreGive(g_peer_open_mutex);
-    if (ret != ESP_PEER_ERR_NONE) { ESP_LOGE(TAG, "CAM2 peer open: %d", ret); return ESP_FAIL; }
-    if (xTaskCreatePinnedToCore(peer2_task, "cam2_peer", 8192, NULL, 12, &g_peer2_task, 0) != pdPASS) return ESP_FAIL;
-    ESP_LOGI(TAG, "CAM2 peer initialized");
-    return ESP_OK;
-}
-
-// ?? UDP relay task: receive H.264 from STA, send via CAM2 peer ??
-static void udp_relay_task(void *arg)
-{
-    static uint32_t cam2_fc = 0;
-    static int64_t  cam2_last = 0;
-    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock < 0) { ESP_LOGE(TAG, "UDP relay socket fail"); vTaskDelete(NULL); return; }
-
-    struct sockaddr_in bind_addr = {};
-    bind_addr.sin_family = AF_INET;
-    bind_addr.sin_port = htons(UDP_PUSH_PORT);
-    bind_addr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-        ESP_LOGE(TAG, "UDP relay bind fail"); close(sock); vTaskDelete(NULL); return;
-    }
-    ESP_LOGI(TAG, "UDP relay listening on :%d", UDP_PUSH_PORT);
-
-    uint8_t *buf = (uint8_t *)heap_caps_aligned_alloc(128, 256 * 1024,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) { close(sock); vTaskDelete(NULL); return; }
-
-    while (1) {
-        struct sockaddr_in from;
-        socklen_t fromlen = sizeof(from);
-        int len = recvfrom(sock, buf, 256 * 1024, 0,
-            (struct sockaddr *)&from, &fromlen);
-        if (len <= 4) continue;  // need at least 4-byte header
-
-        // Header: first 4 bytes = frame length
-        uint32_t frame_len;
-        memcpy(&frame_len, buf, 4);
-        if (frame_len == 0 || frame_len > 256 * 1024 || 4 + frame_len > (uint32_t)len) continue;
-
-        // Wait for IDR on new connection
-        uint8_t *nal = buf + 4;
-        if (g_need_idr2) {
-            // Check for IDR: NAL type 5 (0x65 after start code)
-            bool is_idr = false;
-            for (uint32_t i = 0; i + 4 < frame_len; i++) {
-                if (nal[i] == 0 && nal[i+1] == 0 && nal[i+2] == 0 && nal[i+3] == 1) {
-                    uint8_t ntype = nal[i+4] & 0x1F;
-                    if (ntype == 5) { is_idr = true; break; }
-                }
-            }
-            if (!is_idr) continue;
-            g_need_idr2 = false;
-        }
-
-        if (g_peer2_connected && frame_len > 0) {
-            esp_peer_video_frame_t vf = { .pts = (uint32_t)(esp_timer_get_time() / 1000), .data = nal, .size = (int)frame_len };
-            esp_peer_send_video(g_peer2, &vf);
-        }
-
-        cam2_fc++;
-        int64_t now = esp_timer_get_time();
-        if (cam2_fc % 100 == 0 && cam2_last > 0) {
-            float fps = 100.f * 1000000.f / (float)(now - cam2_last);
-            ESP_LOGI(TAG, "CAM2 relay: %.1f fps, frame=%" PRIu32 " size=%" PRIu32, fps, cam2_fc, frame_len);
-        }
-        if (cam2_fc % 100 == 0) cam2_last = now;
-    }
-    free(buf); close(sock);
-    vTaskDelete(NULL);
 }

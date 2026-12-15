@@ -1,0 +1,26 @@
+menu "RainBotRTC board configuration"
+
+    choice RAINBOT_BOARD_MODE
+        prompt "Board mode"
+        default RAINBOT_BOARD_SINGLE
+        help
+            Select the firmware variant for this ESP32-P4 board.
+
+        config RAINBOT_BOARD_SINGLE
+            bool "Single board (onboard C5 SoftAP, camera A only)"
+            help
+                Starts SoftAP ROBOT_CAM on channel 149 and serves one local
+                OV5647 camera at 192.168.4.1. No UDP relay is started.
+
+        config RAINBOT_BOARD_DUAL_A
+            bool "Dual board - camera A (192.168.4.10)"
+            help
+                Joins the standalone C5_Router SoftAP as camera A.
+
+        config RAINBOT_BOARD_DUAL_B
+            bool "Dual board - camera B (192.168.4.11)"
+            help
+                Joins the standalone C5_Router SoftAP as camera B.
+    endchoice
+
+endmenu

@@ -4,15 +4,6 @@
  * Browser: RTCPeerConnection (iOS Safari / Chrome / Firefox)
  */
 
-// ──── Device Role: uncomment ONE ────
-// #define DEVICE_ROLE_AP       //AP模式
-#define DEVICE_ROLE_STA         //STA模式
-
-// ──── STA Debug Level (uncomment ONE) ────
-// #define STA_DBG_BARE_WIFI        // ① bare WiFi only ✅ PASSED
-// #define STA_DBG_CAMERA_ONLY   // ② + camera, no WebRTC ✅ PASSED
-#define STA_DBG_FULL          // ③ full stack (expect crash)
-
 #include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -34,11 +25,25 @@
 #include "camera/app_video.h"
 
 // WebRTC video interface
-void webrtc_on_yuv_frame(const uint8_t *yuv_data, size_t yuv_len);
-esp_err_t webrtc_video_init(int camera_fd);
-void webrtc_set_ap_mode(bool is_ap);
+void webrtc_on_yuv_frame(const uint8_t *yuv_data, uint32_t width,
+                         uint32_t height, size_t yuv_len);
+esp_err_t webrtc_video_init(int camera_fd, uint32_t width, uint32_t height);
 
 static const char *TAG = "main";
+
+#if CONFIG_RAINBOT_BOARD_SINGLE
+#define BOARD_MODE_NAME "SINGLE"
+#elif CONFIG_RAINBOT_BOARD_DUAL_A
+#define BOARD_MODE_NAME "DUAL_A"
+#define BOARD_STA_IP "192.168.4.10"
+#define BOARD_STA_LAST_OCTET 10
+#elif CONFIG_RAINBOT_BOARD_DUAL_B
+#define BOARD_MODE_NAME "DUAL_B"
+#define BOARD_STA_IP "192.168.4.11"
+#define BOARD_STA_LAST_OCTET 11
+#else
+#error "Select a RainBotRTC board mode in menuconfig"
+#endif
 
 // ── Camera callback: feed YUV420 frames to WebRTC pipeline ──
 static uint32_t g_cam_fc = 0;
@@ -48,8 +53,7 @@ static void camera_cb(uint8_t *buf, uint8_t index, uint32_t w, uint32_t h, size_
 {
     g_cam_fc++;
 
-    // Feed every frame — double-buffering handles async safety
-    webrtc_on_yuv_frame(buf, len);
+    webrtc_on_yuv_frame(buf, w, h, len);
 
     // FPS display every 100 frames
     int64_t now = esp_timer_get_time();
@@ -63,7 +67,7 @@ static void camera_cb(uint8_t *buf, uint8_t index, uint32_t w, uint32_t h, size_
 
 // ── WiFi Setup ──
 
-#ifdef DEVICE_ROLE_AP
+#if CONFIG_RAINBOT_BOARD_SINGLE
 
 static void wifi_ap(void)
 {
@@ -89,8 +93,7 @@ static void wifi_ap(void)
     ESP_LOGI(TAG, "WiFi AP started on channel %d", a_read.ap.channel);
 }
 
-#else // DEVICE_ROLE_STA
-
+#else
 static SemaphoreHandle_t g_sta_ip_got = NULL;
 static char g_sta_ip[16] = "";
 
@@ -114,6 +117,10 @@ static void sta_wifi_event_handler(void *arg, esp_event_base_t base,
     else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *evt = (wifi_event_sta_disconnected_t *)data;
         ESP_LOGW(TAG, "WiFi event: STA DISCONNECTED, reason=%d", evt->reason);
+        esp_err_t err = esp_wifi_connect();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "WiFi reconnect request failed: %s", esp_err_to_name(err));
+        }
     }
 }
 
@@ -122,15 +129,13 @@ static void wifi_init(void)
     g_sta_ip_got = xSemaphoreCreateBinary();
 
     esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
-    // Static IP — avoids DHCP conflict with phone
-    // P4 #1: keep as 192.168.4.10. P4 #2: change to 192.168.4.11.
     esp_netif_dhcpc_stop(sta_netif);
     esp_netif_ip_info_t ip_info;
-    IP4_ADDR(&ip_info.ip, 192, 168, 4, 11);  // <-- P4 #1=10, P4 #2=11
+    IP4_ADDR(&ip_info.ip, 192, 168, 4, BOARD_STA_LAST_OCTET);
     IP4_ADDR(&ip_info.gw, 192, 168, 4, 1);
     IP4_ADDR(&ip_info.netmask, 255, 255, 255, 0);
     esp_netif_set_ip_info(sta_netif, &ip_info);
-    strcpy(g_sta_ip, "192.168.4.11");  // <-- match above
+    strcpy(g_sta_ip, BOARD_STA_IP);
 
     wifi_init_config_t c = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&c));
@@ -161,8 +166,8 @@ static void wifi_init(void)
     if (xSemaphoreTake(g_sta_ip_got, pdMS_TO_TICKS(30000)) == pdTRUE) {
         ESP_LOGI(TAG, "WiFi connected, IP: %s", g_sta_ip);
     } else {
-        ESP_LOGW(TAG, "WiFi STA did not connect within 30s, continuing anyway");
-        strcpy(g_sta_ip, "192.168.4.x"); // fallback
+        ESP_LOGW(TAG, "WiFi STA not connected after 30s; waiting for reconnect events (IP %s)",
+                 g_sta_ip);
     }
 }
 
@@ -218,47 +223,29 @@ extern "C" void app_main(void)
     // Initialize WiFi
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-#ifdef DEVICE_ROLE_AP
-    webrtc_set_ap_mode(true);
+#if CONFIG_RAINBOT_BOARD_SINGLE
     wifi_ap();
 #else
-    webrtc_set_ap_mode(false);
     wifi_init();
 #endif
 
-    // WebRTC init — skip for BARE_WIFI and CAMERA_ONLY
-#if !defined(DEVICE_ROLE_STA) || (defined(STA_DBG_FULL))
-    ESP_ERROR_CHECK(webrtc_video_init(fd));
+    ESP_ERROR_CHECK(webrtc_video_init(fd, cam_w, cam_h));
     ESP_ERROR_CHECK(app_video_register_frame_operation_cb(camera_cb));
-#endif
 
-    // Camera stream — skip only for BARE_WIFI
-#if !defined(DEVICE_ROLE_STA) || !defined(STA_DBG_BARE_WIFI)
     ESP_ERROR_CHECK(app_video_stream_task_start(fd, 0));
-#endif
-
-#if defined(DEVICE_ROLE_STA)
- #ifdef STA_DBG_BARE_WIFI
-    ESP_LOGI(TAG, "STA BARE WIFI — no camera, no WebRTC");
- #elif defined(STA_DBG_CAMERA_ONLY)
-    ESP_LOGI(TAG, "STA CAMERA ONLY — streaming, no WebRTC");
- #else
-    ESP_LOGI(TAG, "STA FULL — camera + WebRTC");
- #endif
-#endif
 
     char url[64];
-#ifdef DEVICE_ROLE_AP
+#if CONFIG_RAINBOT_BOARD_SINGLE
     snprintf(url, sizeof(url), "http://192.168.4.1");
     ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "  WebRTC ready!");
+    ESP_LOGI(TAG, "  WebRTC ready! (%s)", BOARD_MODE_NAME);
     ESP_LOGI(TAG, "  1. Connect to WiFi: ROBOT_CAM");
     ESP_LOGI(TAG, "  2. Open %s", url);
     ESP_LOGI(TAG, "========================================");
 #else
     snprintf(url, sizeof(url), "http://%s", g_sta_ip);
     ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "  WebRTC ready!");
+    ESP_LOGI(TAG, "  WebRTC ready! (%s)", BOARD_MODE_NAME);
     ESP_LOGI(TAG, "  STA IP: %s", g_sta_ip);
     ESP_LOGI(TAG, "  Open %s in browser", url);
     ESP_LOGI(TAG, "========================================");

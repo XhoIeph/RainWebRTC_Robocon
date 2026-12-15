@@ -1,387 +1,1584 @@
-﻿<!DOCTYPE html>
-<html lang="zh">
+<!DOCTYPE html>
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>Robot Cam — 双路</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080a0b">
+<title>RainBotRTC · 图传控制台</title>
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{background:#000;font-family:Arial,sans-serif;padding:8px;display:flex;flex-direction:column;align-items:center}
-/* 切换栏 */
-#switcher{display:flex;align-items:center;justify-content:center;gap:12px;width:100%;max-width:400px;margin-bottom:6px}
-#switcher button{width:36px;height:36px;border:none;border-radius:50%;background:#1a1a2e;color:#fff;font-size:18px;cursor:pointer}
-#switcher button:active{background:#27ae60}
-#switcher span{color:#fff;font-size:15px;font-weight:bold;min-width:80px;text-align:center}
-/* 横屏: 切换栏竖排靠左 */
-@media(orientation:landscape){
-  #switcher{flex-direction:column;width:auto;max-width:none;margin:0 4px 0 0;gap:4px}
-  #switcher span{font-size:11px;min-width:0;writing-mode:vertical-rl}
+:root{
+  color-scheme:dark;
+  --bg:#080a0b;
+  --surface:#101415;
+  --surface-2:#151a1b;
+  --surface-3:#0a0d0e;
+  --line:rgba(238,244,228,.09);
+  --line-strong:rgba(238,244,228,.16);
+  --text:#f0f3e9;
+  --muted:#929c95;
+  --faint:#5f6963;
+  --accent:#d8ff4f;
+  --accent-ink:#111608;
+  --danger:#ff7662;
+  --font-sans:"Segoe UI Variable","Segoe UI","SF Pro Display","PingFang SC","Microsoft YaHei",sans-serif;
+  --font-mono:"Cascadia Mono","SF Mono","Roboto Mono",Consolas,monospace;
 }
-/* 视频裁切容器 */
-#videos{width:100%;max-width:400px;overflow:hidden;border-radius:10px;background:#111;margin-bottom:6px}
-#vidTrack{display:flex;width:200%;transition:transform .25s}
+*{box-sizing:border-box;margin:0;padding:0}
+html{background:var(--bg);-webkit-text-size-adjust:100%}
+body{
+  min-height:100vh;min-height:100dvh;
+  overflow-x:hidden;
+  background:
+    radial-gradient(900px 560px at 8% -12%,rgba(216,255,79,.075),transparent 60%),
+    radial-gradient(760px 520px at 96% 4%,rgba(102,144,255,.045),transparent 62%),
+    var(--bg);
+  color:var(--text);
+  font-family:var(--font-sans);
+  line-height:1.4;
+  -webkit-font-smoothing:antialiased;
+}
+body::before{
+  content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background-image:
+    linear-gradient(rgba(255,255,255,.022) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(255,255,255,.022) 1px,transparent 1px);
+  background-size:44px 44px;
+  mask-image:linear-gradient(to bottom,rgba(0,0,0,.72),transparent 72%);
+  -webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.72),transparent 72%);
+}
+button,input,canvas{-webkit-tap-highlight-color:transparent}
+button{font:inherit}
+::selection{background:var(--accent);color:var(--accent-ink)}
+[hidden]{display:none!important}
+
+.app{
+  width:min(100%,1440px);min-height:100dvh;margin:0 auto;
+  padding:22px clamp(14px,2vw,28px) 18px;
+  display:flex;flex-direction:column;
+}
+
+/* Header */
+.topbar{
+  display:flex;align-items:center;justify-content:space-between;gap:18px;
+  margin-bottom:16px;min-height:44px;
+}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand svg{width:39px;height:39px;flex:none;display:block}
+.brand-copy h1{font-size:20px;line-height:1.05;font-weight:680;letter-spacing:-.035em}
+.brand-copy p{
+  margin-top:5px;font:500 9px/1.1 var(--font-mono);letter-spacing:.19em;
+  color:var(--faint);white-space:nowrap;
+}
+.top-meta{display:flex;align-items:center;gap:14px;flex:none}
+.meta-chip{
+  display:inline-flex;align-items:center;gap:7px;padding:7px 11px;
+  border:1px solid var(--line);border-radius:999px;background:rgba(16,20,21,.72);
+  color:#c5cec6;font-size:10.5px;font-weight:600;letter-spacing:.03em;
+}
+.meta-chip i{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 9px rgba(216,255,79,.45)}
+.top-tech{font:500 9.5px/1 var(--font-mono);letter-spacing:.13em;color:var(--faint);white-space:nowrap}
+.top-tech b{color:#38423e;font-weight:400;padding:0 4px}
+
+/* Main workspace */
+.workspace{
+  flex:1;display:grid;grid-template-columns:minmax(0,1fr) 348px;
+  gap:15px;align-items:start;
+}
+.stage-panel,.panel{
+  background:linear-gradient(180deg,rgba(20,25,25,.96),rgba(13,17,18,.98));
+  border:1px solid var(--line);border-radius:25px;
+  box-shadow:0 26px 70px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.045);
+}
+.stage-panel{min-width:0;padding:10px}
+
+/* Camera tabs */
+.stage-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 5px 10px}
+.cam-tabs{
+  display:inline-flex;align-items:center;gap:3px;padding:4px;
+  border:1px solid rgba(255,255,255,.055);border-radius:15px;background:#080b0c;
+  max-width:100%;
+}
+.cam-tab{
+  min-height:44px;min-width:0;padding:6px 12px 6px 7px;border:1px solid transparent;border-radius:11px;
+  display:flex;align-items:center;gap:9px;background:transparent;color:var(--muted);
+  cursor:pointer;text-align:left;transition:background .18s,border-color .18s,color .18s;
+}
+.cam-tab:hover{background:rgba(255,255,255,.035);color:#cbd3cc}
+.cam-tab.active{
+  background:#1a2020;color:var(--text);border-color:rgba(216,255,79,.2);
+  box-shadow:inset 0 0 0 1px rgba(216,255,79,.03),0 5px 16px rgba(0,0,0,.18);
+}
+.tab-id{
+  width:29px;height:29px;border-radius:9px;display:grid;place-items:center;flex:none;
+  background:rgba(255,255,255,.065);color:#b6c0b9;
+  font:650 12px/1 var(--font-mono);transition:background .18s,color .18s;
+}
+.cam-tab.active .tab-id{background:var(--accent);color:var(--accent-ink)}
+.tab-copy{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0}
+.tab-copy strong{font-size:12.5px;font-weight:620;line-height:1.05;white-space:nowrap}
+.camSt{
+  display:inline-flex;align-items:center;gap:5px;color:var(--faint);
+  font:500 9.5px/1.05 var(--font-sans);letter-spacing:.02em;white-space:nowrap;
+}
+.camSt::before{content:"";width:5px;height:5px;border-radius:50%;background:#54605b;flex:none;transition:background .2s,box-shadow .2s}
+.camSt.ok{color:#c7d3b5}
+.camSt.ok::before{background:var(--accent);box-shadow:0 0 9px rgba(216,255,79,.6);animation:livePulse 2.4s ease-in-out infinite}
+.camSt.wait{color:#d7c495}
+.camSt.wait::before{background:#b79a56;box-shadow:0 0 7px rgba(183,154,86,.28)}
+.camSt.err{color:#ff9b8e}
+.camSt.err::before{background:var(--danger);box-shadow:0 0 7px rgba(255,118,98,.35)}
+.stage-tech{font:500 9px/1 var(--font-mono);letter-spacing:.13em;color:#4e5954;white-space:nowrap;padding-right:4px}
+@keyframes livePulse{0%,100%{box-shadow:0 0 0 0 rgba(216,255,79,.32)}50%{box-shadow:0 0 0 4px rgba(216,255,79,0)}}
+
+/* Video viewport */
+.viewport{
+  position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:18px;
+  background:#020303;border:1px solid rgba(255,255,255,.055);
+  box-shadow:inset 0 0 0 1px rgba(0,0,0,.5);
+}
+.viewport.single .viewport-hint{display:none}
+#vidTrack{
+  width:200%;height:100%;display:flex;
+  transition:transform .42s cubic-bezier(.22,.8,.24,1);will-change:transform;
+}
 #vidTrack.atB{transform:translateX(-50%)}
-.camBox{flex:1;min-width:280px;max-width:400px;background:#111;border-radius:10px;overflow:hidden;position:relative}
-.camBox .label{position:absolute;top:4px;left:8px;z-index:2;color:#fff;background:rgba(0,0,0,.6);padding:2px 8px;border-radius:8px;font-size:11px}
-.camBox video{width:100%;aspect-ratio:16/9;object-fit:contain;background:#000;display:block}
-.camBox .camSt{position:absolute;bottom:4px;right:8px;z-index:2;font-size:10px;padding:2px 6px;border-radius:6px;background:#555;color:#fff}
-.camSt.ok{background:#27ae60}
-.camSt.err{background:#e74c3c}
-.ctrlPanel{width:100%;max-width:400px;background:#1a1a2e;border-radius:10px;margin:8px 0;padding:10px 14px}
-.ctrlPanel h3{color:#ccc;font-size:13px;cursor:pointer;user-select:none;margin:0 0 8px}
-.ctrlPanel h3 .arrow{display:inline-block;transition:transform .3s}
-.ctrlPanel.collapsed .ctrlBody{display:none}
-.ctrlPanel.collapsed .arrow{transform:rotate(-90deg)}
-.ctrlBody{display:flex;flex-direction:column;gap:8px}
-.ctrlRow{display:flex;flex-direction:column;gap:3px}
-.ctrlRow label{color:#aaa;font-size:11px;display:flex;justify-content:space-between}
-.ctrlRow label span{color:#fff;font-weight:bold}
-.ctrlRow input[type=range]{-webkit-appearance:none;width:100%;height:5px;border-radius:3px;background:#333;outline:none}
-.ctrlRow input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#27ae60;cursor:pointer}
-.toggleRow{display:flex;align-items:center;justify-content:space-between}
-.toggleRow label{color:#aaa;font-size:11px}
-.toggle-btn{padding:5px 12px;border:none;border-radius:14px;font-size:11px;cursor:pointer;font-weight:bold}
-.toggle-on{background:#27ae60;color:#fff}
-.toggle-off{background:#e74c3c;color:#fff}
-#log{color:#666;font-size:10px;text-align:center;margin:4px;word-break:break-all;max-height:30px;overflow:hidden}
-/* 摇杆 */
-#joyArea{width:100%;max-width:400px;display:flex;flex-direction:column;align-items:center;margin:8px 0}
-#joyLabel{color:#aaa;font-size:11px;margin-bottom:4px}
-#joyCanvas{border-radius:50%;background:#1a1a2e;touch-action:none;border:2px solid #333}
-/* 横屏: 切换栏左, 画面中, 摇杆右 */
-#mainWrap{display:flex;flex-direction:column;align-items:center;width:100%}
-@media(orientation:landscape){
-  #mainWrap{flex-direction:row;align-items:center;justify-content:center;gap:6px}
-  #mainWrap .leftCol{flex:0 1 auto;max-width:55vw}
-  #mainWrap #joyArea{flex:0 0 auto;max-width:30vw;margin:0}
-  #joyCanvas{width:min(180px,28vw);height:min(180px,28vw)}
+.camBox{position:relative;flex:0 0 50%;width:50%;height:100%;min-width:0;overflow:hidden;background:#000}
+.viewport.single #vidTrack{width:100%;transform:none}
+.viewport.single .camBox{flex-basis:100%;width:100%}
+.camBox video{width:100%;height:100%;display:block;object-fit:contain;background:#000}
+.video-empty{position:absolute;inset:0;z-index:1;display:grid;place-content:center;justify-items:center;gap:9px;color:#7e8982;font-size:12px;pointer-events:none;transition:opacity .2s,visibility .2s}
+.video-empty span{width:7px;height:7px;border-radius:50%;background:#b6c17e}
+.camBox.has-video .video-empty{opacity:0;visibility:hidden}
+.viewport-foot{
+  position:absolute;left:12px;right:12px;bottom:12px;z-index:2;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;pointer-events:none;
 }
-@media(min-width:768px){#joyCanvas{width:220px;height:220px}}
+#camCaption,.viewport-hint{
+  display:inline-flex;align-items:center;gap:6px;padding:7px 10px;
+  background:rgba(7,10,10,.68);border:1px solid rgba(255,255,255,.1);border-radius:10px;
+  color:#dce3da;font-size:10px;line-height:1;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+}
+#camCaption{font-weight:640;letter-spacing:.045em}
+.viewport-hint{color:#9da8a0}
+.keycap{
+  display:inline-grid;place-items:center;min-width:21px;height:20px;padding:0 5px;
+  border:1px solid rgba(255,255,255,.11);border-bottom-color:rgba(255,255,255,.2);border-radius:5px;
+  background:#0a0d0e;color:#bdc7c0;font:550 9.5px/1 var(--font-mono);
+  transition:background .12s,color .12s,border-color .12s,transform .12s;
+}
+.keycap.down{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);transform:translateY(1px)}
+
+/* Side panels */
+.side-panel{display:flex;flex-direction:column;gap:13px;min-width:0}
+.panel{overflow:hidden}
+.drive-panel{padding:17px 17px 15px}
+.panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:13px}
+.eyebrow{display:block;font:550 8.5px/1 var(--font-mono);letter-spacing:.2em;color:var(--accent);opacity:.82}
+.panel h2{margin-top:5px;font-size:17px;line-height:1.1;font-weight:650;letter-spacing:-.025em}
+.state-chip{
+  display:inline-flex;align-items:center;gap:6px;flex:none;padding:6px 9px;border-radius:999px;
+  border:1px solid var(--line);background:#0a0d0e;color:var(--muted);font-size:9.5px;font-weight:600;line-height:1;
+  transition:background .18s,color .18s,border-color .18s;
+}
+.state-chip i{width:5px;height:5px;border-radius:50%;background:#59655f;transition:background .18s,box-shadow .18s}
+.state-chip.active{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.state-chip.active i{background:var(--accent-ink);box-shadow:none}
+.state-chip.armed{background:rgba(216,255,79,.09);border-color:rgba(216,255,79,.3);color:#d9ecaa}
+.state-chip.armed i{background:var(--accent);box-shadow:0 0 7px rgba(216,255,79,.4)}
+
+.axis-readout{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:7px}
+.axis{
+  display:flex;align-items:center;justify-content:space-between;padding:8px 10px;
+  border:1px solid rgba(255,255,255,.06);border-radius:11px;background:#090c0d;
+}
+.axis span{font:500 9px/1 var(--font-mono);letter-spacing:.12em;color:var(--faint)}
+.axis strong{font:600 14px/1 var(--font-mono);color:#e5ebe1;font-variant-numeric:tabular-nums}
+
+.joystick-wrap{display:grid;place-items:center;padding:5px 0 10px}
+#joyCanvas{
+  display:block;width:min(100%,226px);height:auto;aspect-ratio:1;border-radius:50%;
+  touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;
+  outline:none;filter:drop-shadow(0 14px 22px rgba(0,0,0,.26));
+}
+#joyCanvas:active{cursor:grabbing}
+
+.trigger-btn{
+  width:100%;display:flex;align-items:center;gap:10px;padding:10px 12px;
+  border:1px solid var(--line);border-radius:14px;background:#111617;color:var(--text);
+  text-align:left;cursor:pointer;transition:background .18s,border-color .18s,transform .12s;
+}
+.trigger-btn:hover{border-color:var(--line-strong);background:#141a1b}
+.trigger-btn:active{transform:scale(.992)}
+.trigger-btn[aria-pressed="true"]{background:rgba(216,255,79,.075);border-color:rgba(216,255,79,.35)}
+.trigger-led{width:8px;height:8px;flex:none;border-radius:50%;background:#4e5a54;transition:background .18s,box-shadow .18s}
+.trigger-btn[aria-pressed="true"] .trigger-led{background:var(--accent);box-shadow:0 0 10px rgba(216,255,79,.55)}
+.trigger-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.trigger-copy small{font:500 8px/1.1 var(--font-mono);letter-spacing:.14em;color:var(--faint)}
+.trigger-copy strong{font-size:12.5px;line-height:1.15;font-weight:620;color:#e1e8dd}
+.trigger-switch{
+  position:relative;width:34px;height:20px;flex:none;border-radius:999px;
+  border:1px solid var(--line);background:#080b0c;transition:background .18s,border-color .18s;
+}
+.trigger-switch::after{
+  content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;
+  background:#69756f;transition:transform .2s cubic-bezier(.2,.8,.2,1),background .18s;
+}
+.trigger-btn[aria-pressed="true"] .trigger-switch{background:var(--accent);border-color:transparent}
+.trigger-btn[aria-pressed="true"] .trigger-switch::after{transform:translateX(14px);background:var(--accent-ink)}
+
+.key-hint{display:flex;align-items:center;justify-content:center;gap:5px;margin-top:11px;color:var(--faint);font-size:9.5px}
+.key-hint span{margin-left:4px}
+
+/* Settings panel */
+.settings-toggle{
+  width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:15px 17px;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer;
+  transition:background .18s;
+}
+.settings-toggle:hover{background:rgba(255,255,255,.02)}
+.settings-toggle-right{display:flex;align-items:center;gap:9px;min-width:0}
+#settingsSummary{
+  max-width:178px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font:500 9.5px/1.2 var(--font-mono);letter-spacing:.015em;color:var(--muted);
+}
+.chevron{
+  width:25px;height:25px;flex:none;display:grid;place-items:center;border:1px solid var(--line);
+  border-radius:50%;background:#0a0d0e;transition:transform .22s,border-color .18s;
+}
+.chevron::before{
+  content:"";width:6px;height:6px;margin-top:-3px;
+  border-right:1.5px solid #aeb8b0;border-bottom:1.5px solid #aeb8b0;
+  transform:rotate(45deg);
+}
+.settings-panel.collapsed .chevron::before{transform:rotate(-45deg);margin:0 0 0 -2px}
+.settings-body{
+  display:flex;flex-direction:column;gap:14px;padding:15px 17px 17px;
+  border-top:1px solid var(--line);background:rgba(6,9,10,.22);
+}
+.settings-camline{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:10px;color:var(--faint)}
+.settings-camline strong{font-size:10.5px;font-weight:600;color:#c9d2ca}
+.setting-group{display:flex;flex-direction:column;gap:10px}
+.setting-group + .setting-group{border-top:1px solid rgba(255,255,255,.065);padding-top:13px}
+.group-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.group-head h3{font-size:11.5px;font-weight:630;color:#cfd7d0;letter-spacing:.02em}
+.group-head span{font:500 8.5px/1 var(--font-mono);letter-spacing:.13em;color:var(--faint)}
+.cam-body{display:flex;flex-direction:column;gap:10px}
+.empty-note{
+  padding:11px 10px;border:1px dashed rgba(255,255,255,.095);border-radius:10px;
+  background:rgba(255,255,255,.015);color:var(--faint);font-size:10.5px;text-align:center;
+}
+.ctrlRow{display:flex;flex-direction:column;gap:6px}
+.ctrlRow label{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--muted);font-size:10.5px}
+.ctrlRow label .control-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.control-value{
+  min-width:38px;padding:3px 6px;border:1px solid rgba(255,255,255,.075);border-radius:6px;
+  background:#090c0d;color:#e6ece3;text-align:center;
+  font:600 10.5px/1.1 var(--font-mono);font-variant-numeric:tabular-nums;
+}
+input[type="range"]{
+  --p:50%;-webkit-appearance:none;appearance:none;width:100%;height:20px;margin:0;
+  background:transparent;cursor:pointer;outline:none;
+}
+input[type="range"]::-webkit-slider-runnable-track{
+  height:4px;border-radius:999px;
+  background:linear-gradient(90deg,var(--accent) 0 var(--p),#29312f var(--p) 100%);
+}
+input[type="range"]::-moz-range-track{height:4px;border-radius:999px;background:#29312f}
+input[type="range"]::-moz-range-progress{height:4px;border-radius:999px;background:var(--accent)}
+input[type="range"]::-webkit-slider-thumb{
+  -webkit-appearance:none;appearance:none;width:15px;height:15px;margin-top:-5.5px;border-radius:50%;
+  background:#f2f5ec;border:2px solid #111617;box-shadow:0 0 0 1px rgba(216,255,79,.55),0 2px 6px rgba(0,0,0,.45);
+}
+input[type="range"]::-moz-range-thumb{
+  width:12px;height:12px;border-radius:50%;background:#f2f5ec;border:2px solid #111617;
+  box-shadow:0 0 0 1px rgba(216,255,79,.55),0 2px 6px rgba(0,0,0,.45);
+}
+input[type="range"]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 4px rgba(216,255,79,.28)}
+input[type="range"]:focus-visible::-moz-range-thumb{box-shadow:0 0 0 4px rgba(216,255,79,.28)}
+.action-btn{
+  width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:9px 11px;border:1px solid var(--line);border-radius:11px;background:#0a0d0e;
+  color:#dce4db;font-size:10.5px;font-weight:610;cursor:pointer;
+  transition:border-color .18s,color .18s,background .18s,transform .12s;
+}
+.action-btn:hover{border-color:var(--line-strong);background:#0f1314}
+.action-btn:active{transform:scale(.994)}
+.action-btn .action-meta{font:500 8.5px/1 var(--font-mono);letter-spacing:.13em;color:var(--faint)}
+.action-btn.is-done{border-color:rgba(216,255,79,.42);color:var(--accent);background:rgba(216,255,79,.055)}
+.action-btn.is-done .action-meta{color:var(--accent)}
+
+:is(button,input,canvas):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type="range"]:focus-visible{outline:none}
+
+/* Footer log */
+.system-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+  min-height:26px;margin-top:12px;padding:0 5px;
+}
+.log-wrap{display:flex;align-items:center;gap:8px;min-width:0}
+.log-indicator{width:5px;height:5px;border-radius:50%;background:#56625c;flex:none}
+#log{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:10px}
+.footer-meta{flex:none;color:#424d48;font:500 8.5px/1 var(--font-mono);letter-spacing:.14em;white-space:nowrap}
+
+/* Responsive */
+@media (max-width:960px){
+  .app{padding:14px 12px 14px}
+  .workspace{grid-template-columns:minmax(0,1fr);gap:12px}
+  .topbar{margin-bottom:12px}
+  .stage-panel{border-radius:21px;padding:8px}
+  .panel{border-radius:21px}
+  .stage-bar{padding:2px 3px 8px}
+  .viewport{border-radius:14px}
+  .side-panel{gap:12px}
+  .drive-panel{padding:17px 17px 15px}
+  #joyCanvas{width:min(58vw,232px)}
+}
+@media (max-width:560px){
+  .app{padding:11px 10px 14px}
+  .brand svg{width:35px;height:35px}
+  .brand-copy h1{font-size:18px}
+  .brand-copy p{font-size:8px;letter-spacing:.15em}
+  .top-tech{display:none}
+  .meta-chip{padding:6px 9px;font-size:9.5px}
+  .stage-tech{display:none}
+  .cam-tabs{width:100%}
+  .cam-tab{flex:1;padding-right:9px}
+  .viewport-foot{left:8px;right:8px;bottom:8px}
+  #camCaption{padding:6px 8px;font-size:9px}
+  .viewport-hint{display:none}
+  .drive-panel{padding:16px 14px 14px}
+  .settings-toggle{padding:14px}
+  .settings-body{padding:14px}
+  #settingsSummary{max-width:155px}
+  .system-bar{margin-top:9px}
+  .footer-meta{display:none}
+}
+@media (orientation:landscape) and (max-height:600px) and (min-width:640px){
+  .app{height:100dvh;min-height:0;padding:6px 10px;overflow:hidden}
+  .topbar{min-height:31px;margin-bottom:6px}
+  .brand svg{width:31px;height:31px}
+  .brand-copy{display:flex;align-items:baseline;gap:10px}
+  .brand-copy h1{font-size:17px}
+  .brand-copy p{margin:0;font-size:8px}
+  .top-tech{display:none}
+  .workspace{flex:1;min-height:0;display:flex;align-items:flex-start;justify-content:center;gap:9px;overflow:hidden}
+  .stage-panel{flex:0 1 auto;width:min(calc((100dvh - 132px) * 16 / 9 + 12px),calc(100vw - 240px));min-width:0;padding:5px;border-radius:18px}
+  .stage-bar{padding:1px 2px 5px}
+  .cam-tab{min-height:35px;padding:4px 9px 4px 5px}
+  .tab-id{width:25px;height:25px}
+  .tab-copy strong{font-size:11px}
+  .stage-tech{display:none}
+  .viewport{border-radius:11px}
+  .viewport-foot{left:7px;right:7px;bottom:7px}
+  .viewport-hint{display:none}
+  .side-panel{flex:0 0 clamp(200px,27vw,230px);height:100%;min-height:0;overflow-y:auto;gap:9px;padding-right:1px}
+  .side-panel > .panel{flex:none}
+  .drive-panel{padding:9px 10px 8px;border-radius:18px}
+  .panel-head{margin-bottom:7px}
+  .panel h2{font-size:14px;margin-top:3px}
+  .axis-readout{margin-bottom:2px;gap:5px}
+  .axis{padding:5px 7px}
+  .axis strong{font-size:11px}
+  .joystick-wrap{padding:1px 0 5px}
+  #joyCanvas{width:min(31vh,148px)}
+  .trigger-btn{padding:7px 8px;border-radius:11px;gap:7px}
+  .trigger-copy small{display:none}
+  .trigger-copy strong{font-size:11px}
+  .key-hint{display:none}
+  .settings-toggle{padding:10px 12px}
+  #settingsSummary{display:none}
+  .settings-panel{max-height:none;overflow:hidden}
+  .system-bar{margin-top:5px;min-height:18px}
+  .footer-meta{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+}
 </style>
 </head>
 <body>
-<div id="mainWrap">
-<!-- 切换栏 -->
-<div id="switcher">
-  <button onclick="switchCam(-1)">&#9664;</button>
-  <span id="camLabel">&#128247; 相机A</span>
-  <button onclick="switchCam(1)">&#9654;</button>
-</div>
-<div class="leftCol">
-<!-- 视频裁切 -->
-<div id="videos">
-  <div id="vidTrack">
-    <div class="camBox" id="boxA">
-      <div class="label">&#128247; 相机A (主机)</div>
-      <video id="vA" autoplay playsinline muted></video>
-      <div class="camSt" id="stA">等待</div>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" aria-hidden="true">
+        <rect x="1" y="1" width="38" height="38" rx="12" fill="#111617" stroke="rgba(240,243,233,.14)"/>
+        <path d="M10.5 25.5c0-8.2 5.2-13.5 15.3-13.5" fill="none" stroke="#d8ff4f" stroke-width="3.1" stroke-linecap="round"/>
+        <path d="M10.5 30.5c0-5.3 5.8-9.2 15.7-9.2" fill="none" stroke="#f0f3e9" stroke-opacity=".54" stroke-width="2.4" stroke-linecap="round"/>
+        <circle cx="29" cy="28.5" r="3" fill="#f0f3e9"/>
+      </svg>
+      <div class="brand-copy">
+        <h1>RainBotRTC</h1>
+        <p>ROBOCON · VISION CONTROL</p>
+      </div>
     </div>
-    <div class="camBox" id="boxB">
-      <div class="label">&#128247; 相机B (从机)</div>
-      <video id="vB" autoplay playsinline muted></video>
-      <div class="camSt" id="stB">等待</div>
+    <div class="top-meta">
+      <span class="meta-chip"><i></i><span id="modeChip">单机位</span></span>
+      <span class="top-tech">OV5647 <b>/</b> H.264</span>
     </div>
-  </div>
-</div>
+  </header>
 
-<div id="camCtrl" class="ctrlPanel collapsed">
-  <h3 onclick="togglePanel('camCtrl')"><span class="arrow">▼</span> 📷 相机A控制</h3>
-  <div class="ctrlBody" id="camBody"></div>
-</div>
+  <main class="workspace">
+    <section class="stage-panel" aria-label="摄像头画面">
+      <div class="stage-bar">
+        <div class="cam-tabs" role="tablist" aria-label="选择机位">
+          <button class="cam-tab" id="tabA" type="button" role="tab" aria-selected="true" aria-controls="boxA">
+            <span class="tab-id">A</span>
+            <span class="tab-copy">
+              <strong>A 机位</strong>
+              <span class="camSt" id="stA" role="status">等待</span>
+            </span>
+          </button>
+          <button class="cam-tab" id="tabB" type="button" role="tab" aria-selected="false" aria-controls="boxB" hidden>
+            <span class="tab-id">B</span>
+            <span class="tab-copy">
+              <strong>B 机位</strong>
+              <span class="camSt" id="stB" role="status">等待</span>
+            </span>
+          </button>
+        </div>
+      </div>
 
-<div id="encCtrl" class="ctrlPanel collapsed">
-  <h3 onclick="togglePanel('encCtrl')"><span class="arrow">▼</span> 🎬 相机A编码</h3>
-  <div class="ctrlBody">
-    <div class="ctrlRow">
-      <label>码率 <span id="v_bitrate">6</span> Mbps</label>
-      <input type="range" id="s_bitrate" min="2" max="15" step="1" value="6" oninput="onEncVal('bitrate',this.value)">
-    </div>
-    <div class="ctrlRow">
-      <label>GOP <span id="v_gop">15</span> 帧</label>
-      <input type="range" id="s_gop" min="5" max="60" step="1" value="15" oninput="onEncVal('gop',this.value)">
-    </div>
-    <div class="ctrlRow">
-      <button class="toggle-btn toggle-on" onclick="forceIDR()" style="width:100%;padding:8px">⚡ 强制刷新A (IDR)</button>
-    </div>
-  </div>
-</div>
+      <div class="viewport single" id="viewport">
+        <div id="vidTrack">
+          <div class="camBox" id="boxA">
+            <video id="vA" autoplay playsinline muted></video>
+            <div class="video-empty" aria-hidden="true"><span></span><b>等待摄像头画面</b></div>
+          </div>
+          <div class="camBox" id="boxB" hidden>
+            <video id="vB" autoplay playsinline muted></video>
+            <div class="video-empty" aria-hidden="true"><span></span><b>等待摄像头画面</b></div>
+          </div>
+        </div>
+        <div class="viewport-foot">
+          <span id="camCaption">CAM A</span>
+          <span class="viewport-hint"><span class="keycap">←</span><span class="keycap">→</span> 切换机位</span>
+        </div>
+      </div>
+    </section>
 
-</div><!-- /leftCol -->
-<!-- 摇杆 -->
-<div id="joyArea">
-  <div id="joyLabel">&#127918; 摇杆 X:0 Y:0</div>
-  <button id="joyBtn" class="toggle-btn toggle-off" onclick="toggleBtn()" style="margin-bottom:8px;padding:8px 20px;font-size:13px">&#128295; 按钮: 关</button>
-  <canvas id="joyCanvas" width="180" height="180" style="margin-top:8px"></canvas>
+    <aside class="side-panel" aria-label="控制面板">
+      <section class="panel drive-panel">
+        <div class="panel-head">
+          <div>
+            <span class="eyebrow">DRIVE</span>
+            <h2>运动控制</h2>
+          </div>
+          <span class="state-chip" id="joyState"><i></i><span id="joyStateText">待命</span></span>
+        </div>
+
+        <div class="axis-readout" aria-label="摇杆坐标">
+          <div class="axis"><span>AXIS X</span><strong id="joyXVal">+000</strong></div>
+          <div class="axis"><span>AXIS Y</span><strong id="joyYVal">+000</strong></div>
+        </div>
+
+        <div class="joystick-wrap">
+          <canvas id="joyCanvas" width="452" height="452" role="img" aria-label="虚拟摇杆，拖动控制方向，也可使用 W A S D 键盘控制"></canvas>
+        </div>
+
+        <button class="trigger-btn" id="joyBtn" type="button" aria-pressed="false">
+          <span class="trigger-led" aria-hidden="true"></span>
+          <span class="trigger-copy">
+            <small>ACTION BUTTON</small>
+            <strong id="joyBtnText">按钮关闭</strong>
+          </span>
+          <span class="trigger-switch" aria-hidden="true"></span>
+        </button>
+
+        <div class="key-hint" aria-hidden="true">
+          <span class="keycap" data-key="w">W</span>
+          <span class="keycap" data-key="a">A</span>
+          <span class="keycap" data-key="s">S</span>
+          <span class="keycap" data-key="d">D</span>
+          <span>键盘控制</span>
+        </div>
+      </section>
+
+      <section class="panel settings-panel collapsed" id="settingsPanel">
+        <button class="settings-toggle" id="settingsToggle" type="button" aria-expanded="false" aria-controls="settingsBody">
+          <div>
+            <span class="eyebrow">VISION</span>
+            <h2>画面设置</h2>
+          </div>
+          <span class="settings-toggle-right">
+            <span id="settingsSummary">机位 A · 6 Mbps · GOP 15</span>
+            <span class="chevron" aria-hidden="true"></span>
+          </span>
+        </button>
+
+        <div class="settings-body" id="settingsBody" hidden>
+          <div class="settings-camline">
+            <span>当前控制</span>
+            <strong id="settingsCam">机位 A</strong>
+          </div>
+
+          <section class="setting-group" aria-labelledby="sensorHeading">
+            <div class="group-head">
+              <h3 id="sensorHeading">传感器</h3>
+              <span>OV5647</span>
+            </div>
+            <div id="camBody" class="cam-body">
+              <div class="empty-note">正在读取相机参数…</div>
+            </div>
+          </section>
+
+          <section class="setting-group" aria-labelledby="encoderHeading">
+            <div class="group-head">
+              <h3 id="encoderHeading">视频编码</h3>
+              <span>H.264</span>
+            </div>
+            <div class="ctrlRow">
+              <label for="s_bitrate">
+                <span class="control-name">码率</span>
+                <output class="control-value" id="v_bitrate" for="s_bitrate">6 Mbps</output>
+              </label>
+              <input type="range" id="s_bitrate" min="2" max="15" step="1" value="6" aria-label="码率，单位 Mbps">
+            </div>
+            <div class="ctrlRow">
+              <label for="s_gop">
+                <span class="control-name">关键帧间隔</span>
+                <output class="control-value" id="v_gop" for="s_gop">15 帧</output>
+              </label>
+              <input type="range" id="s_gop" min="5" max="60" step="1" value="15" aria-label="关键帧间隔，单位帧">
+            </div>
+            <button class="action-btn" id="idrBtn" type="button">
+              <span class="action-label">刷新关键帧</span>
+              <span class="action-meta">FORCE IDR</span>
+            </button>
+          </section>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="system-bar">
+    <div class="log-wrap">
+      <span class="log-indicator" aria-hidden="true"></span>
+      <span id="log" role="status" aria-live="polite">正在连接图传链路…</span>
+    </div>
+    <span class="footer-meta">LOCAL CONTROL · 10 HZ</span>
+  </footer>
 </div>
-</div><!-- /mainWrap -->
-<div id="log"></div>
 
 <script>
-// ── Per-camera WebRTC helper ──
-function Cam(id, ip){
-  this.id=id; this.ip=ip;
-  // Empty ip = same-origin (relative URL), non-empty = cross-origin (absolute URL)
-  this.baseURL = ip ? 'http://'+ip : '';
-  this.pc=null; this.sse=null; this.cQ=[];
-  let self=this;
+'use strict';
 
-  this.setSt=function(cls,txt){
-    let e=document.getElementById('st'+id);
-    if(e){e.textContent=txt;e.className='camSt '+(cls||'')}
+// ── Shared helpers ──
+function $(id){ return document.getElementById(id); }
+function log(message){
+  console.log(message);
+  var el=$('log');
+  if(el) el.textContent=message;
+}
+function isFormField(target){
+  return !!(target && target.closest && target.closest('input,textarea,select,[contenteditable="true"]'));
+}
+function camStateLabel(state){
+  if(state==='failed') return '连接失败';
+  if(state==='disconnected') return '连接中断';
+  if(state==='closed') return '已关闭';
+  return state;
+}
+
+// ── Per-camera WebRTC client ──
+var VIDEO_STALL_MS=2500;
+var VIDEO_WAIT_TIMEOUT_MS=30000;
+
+function Cam(id, ip){
+  this.id=id;
+  this.baseURL=ip ? 'http://'+ip : '';
+  this.pc=null;
+  this.sse=null;
+  this.pendingCandidates=[];
+  this.videoWatch=null;
+  this.live=false;
+  this.retryTimer=null;
+  this.connectToken=0;
+  var self=this;
+
+  this.setSt=function(kind,text){
+    var el=$('st'+id);
+    if(!el) return;
+    el.textContent=text;
+    el.className='camSt '+(kind||'');
+    var box=$('box'+id);
+    if(box) box.classList.toggle('has-video',kind==='ok');
   };
 
-  this.sseRetry=0; this.vidPoll=null;
+  this.stopVideoWatch=function(){
+    var watch=self.videoWatch;
+    self.videoWatch=null;
+    self.live=false;
+    if(!watch) return;
+    watch.cleaned=true;
+    if(watch.timer){ clearInterval(watch.timer); watch.timer=null; }
+    if(watch.cancelFrame) watch.cancelFrame();
+    watch.cleanup.forEach(function(remove){ remove(); });
+    watch.cleanup=[];
+  };
+
+  this.clearVideo=function(){
+    self.stopVideoWatch();
+    var video=$('v'+self.id);
+    if(!video) return;
+    try{ video.pause(); }catch(e){}
+    video.srcObject=null;
+  };
+
+  this.closePeer=function(){
+    self.clearVideo();
+    if(self.pc){
+      self.pc.ontrack=null;
+      self.pc.onconnectionstatechange=null;
+      self.pc.oniceconnectionstatechange=null;
+      self.pc.onicegatheringstatechange=null;
+      try{ self.pc.close(); }catch(e){}
+      self.pc=null;
+    }
+  };
+
+  this.isVideoLive=function(){
+    var watch=self.videoWatch;
+    var video=$('v'+self.id);
+    if(!self.live || !self.pc || !watch || watch.pc!==self.pc) return false;
+    if(!video || video.readyState<2 || video.videoWidth<=0 || video.ended || video.paused) return false;
+    if(watch.track && watch.track.readyState==='ended') return false;
+    if(document.hidden) return true;
+    return Date.now()-watch.lastFrameAt<VIDEO_STALL_MS;
+  };
+
+  this.scheduleReconnect=function(token){
+    if(token!==self.connectToken || self.retryTimer) return;
+    self.retryTimer=setTimeout(function(){
+      self.retryTimer=null;
+      if(token===self.connectToken) self.connect();
+    },1800);
+  };
+
   this.connect=function(){
-    if(self.sse) self.sse.close();
-    self.sse = new EventSource(self.baseURL+'/webrtc/signal');
-    self.sse.onopen = ()=>{ self.setSt('','SSE OK'); };
-    self.sse.onerror = ()=>{
-      self.setSt('err','SSE断');
-      // auto-reconnect after 2s unless we're in a good state
-      setTimeout(()=>{ if(self.sse&&self.sse.readyState===EventSource.CLOSED) self.connect() },2000);
+    var keepLive=self.isVideoLive();
+    var token=++self.connectToken;
+    if(self.retryTimer){ clearTimeout(self.retryTimer); self.retryTimer=null; }
+    if(self.sse){ self.sse.close(); self.sse=null; }
+    if(!keepLive){
+      self.closePeer();
+      self.setSt('','连接中');
+    }
+    var source=new EventSource(self.baseURL+'/webrtc/signal');
+    self.sse=source;
+
+    source.onopen=function(){
+      if(token!==self.connectToken) return;
+      if(!self.isVideoLive()) self.setSt('','信令就绪');
     };
-    self.sse.onmessage = e => {
+    source.onerror=function(){
+      if(token!==self.connectToken) return;
+      if(!self.isVideoLive()) self.setSt('err','连接中断');
+      if(source.readyState===EventSource.CLOSED) self.scheduleReconnect(token);
+    };
+    source.onmessage=function(event){
+      if(token!==self.connectToken) return;
       try{
-        let m=JSON.parse(e.data);
-        if(m.type==='connected') self.createPC();
-        else if(m.type==='offer') self.handleOffer(m.sdp);
-        else if(m.type==='candidate') self.handleCandidate(m.candidate);
-        else if(m.type==='status'&&m.state==='connected') self.setSt('ok','已连接');
+        var message=JSON.parse(event.data);
+        if(message.type==='connected'){
+          self.createPC();
+        }else if(message.type==='offer'){
+          if(!self.pc) self.createPC();
+          self.handleOffer(message.sdp);
+        }else if(message.type==='candidate'){
+          self.handleCandidate(message.candidate);
+        }else if(message.type==='status' && message.state==='connected'){
+          if(!self.isVideoLive()) self.setSt('wait','等待视频');
+        }
       }catch(err){}
     };
   };
 
   this.createPC=function(){
-    if(self.pc) self.pc.close();
-    if(self.vidPoll) clearInterval(self.vidPoll);
-    self.pc=new RTCPeerConnection({iceServers:[{urls:['stun:stun.l.google.com:19302']}]});
-    self.pc.ontrack=e=>{
-      if(e.track.kind==='video'){
-        let v=document.getElementById('v'+id);
-        v.srcObject=e.streams[0];
-        v.play().catch(()=>{});
-        self.setSt('','等待视频...');
-        let waited=0, lastCS='';
-        self.vidPoll=setInterval(()=>{
-          // Check if peer is still alive
-          let cs=self.pc?self.pc.connectionState:'closed';
-          if(cs!==lastCS){ log('Cam'+id+' conn: '+cs); lastCS=cs; }
-          if(cs==='failed'||cs==='disconnected'||cs==='closed'){
-            clearInterval(self.vidPoll); self.vidPoll=null;
-            self.setSt('err',cs);
-            // reconnect after 2s
-            setTimeout(()=>self.connect(),2000);
-            return;
-          }
-          // Check video playback
-          if(v.readyState>=2){
-            clearInterval(self.vidPoll); self.vidPoll=null;
-            self.setSt('ok','已连接');
-            log('Cam'+id+' OK after '+waited+'ms');
-            return;
-          }
-          v.play().catch(()=>{});
-          waited+=500;
-          if(waited>=5000){
-            log('Cam'+id+' stuck, forcing IDR');
-            if(id==='A') forceIDR(); else forceIDR();
-            waited=0;
-          }
-          if(waited>=30000){
-            clearInterval(self.vidPoll); self.vidPoll=null;
-            self.setSt('err','超时重连');
-            self.connect();
-          }
-        },500);
+    self.closePeer();
+    self.pendingCandidates=[];
+    self.setSt('wait','等待视频');
+    var pc=new RTCPeerConnection({iceServers:[]});
+    self.pc=pc;
+
+    pc.ontrack=function(event){
+      if(pc!==self.pc) return;
+      if(event.track.kind!=='video') return;
+      var video=$('v'+self.id);
+      if(!video) return;
+      if(event.streams && event.streams[0]){
+        video.srcObject=event.streams[0];
+      }else{
+        var stream=new MediaStream();
+        stream.addTrack(event.track);
+        video.srcObject=stream;
+      }
+      video.play().catch(function(){});
+      self.setSt('wait','等待视频');
+      self.watchVideo(video,pc);
+    };
+
+    pc.onconnectionstatechange=function(){
+      if(pc!==self.pc) return;
+      var state=pc.connectionState;
+      if(state==='failed'||state==='disconnected'||state==='closed'){
+        self.live=false;
+        self.setSt('err',camStateLabel(state));
+        self.scheduleReconnect(self.connectToken);
+      }else if(state==='connected'){
+        if(!self.isVideoLive()) self.setSt('wait','等待视频');
       }
     };
-    self.pc.oniceconnectionstatechange=()=>{
-      let s=self.pc.iceConnectionState;
-      if(s==='failed'||s==='disconnected') self.setSt('err',s);
+    pc.oniceconnectionstatechange=function(){
+      if(pc!==self.pc) return;
+      var state=pc.iceConnectionState;
+      if(state==='failed'||state==='disconnected'){
+        self.live=false;
+        self.setSt('err',camStateLabel(state));
+        self.scheduleReconnect(self.connectToken);
+      }
     };
-    self.pc.onconnectionstatechange=()=>{
-      let s=self.pc.connectionState;
-      log('Cam'+id+' conn: '+s);
-      if(s==='failed'||s==='disconnected') self.setSt('err',s);
+  };
+
+  this.watchVideo=function(video,pc){
+    self.stopVideoWatch();
+    self.setSt('wait','等待视频');
+
+    var watch={
+      pc:pc,
+      video:video,
+      track:null,
+      lastFrameAt:0,
+      startedAt:Date.now(),
+      lastForceAt:0,
+      lastPlayAt:0,
+      lastTime:video.currentTime,
+      frameId:null,
+      cancelFrame:null,
+      timer:null,
+      cleanup:[],
+      cleaned:false
     };
+    self.videoWatch=watch;
+
+    function isCurrent(){
+      return !watch.cleaned && self.videoWatch===watch && self.pc===pc;
+    }
+    function setWaiting(){
+      if(!isCurrent()) return;
+      self.live=false;
+      self.setSt('wait','等待视频');
+    }
+    function markFrame(){
+      if(!isCurrent()) return;
+      if(video.readyState<2 || video.videoWidth<=0 || video.ended || video.paused) return;
+      if(watch.track && watch.track.readyState==='ended') return;
+      watch.lastFrameAt=Date.now();
+      if(self.retryTimer){ clearTimeout(self.retryTimer); self.retryTimer=null; }
+      if(!self.live){
+        self.live=true;
+        self.setSt('ok','在线');
+        log('机位 '+self.id+' 视频已就绪');
+      }
+    }
+    function markInterrupted(){
+      if(!isCurrent()) return;
+      self.live=false;
+      self.setSt('err','视频中断');
+      self.scheduleReconnect(self.connectToken);
+    }
+
+    var stream=video.srcObject;
+    watch.track=stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+    if(watch.track && watch.track.addEventListener){
+      var onTrackEnded=function(){ markInterrupted(); };
+      watch.track.addEventListener('ended',onTrackEnded);
+      watch.cleanup.push(function(){
+        try{ watch.track.removeEventListener('ended',onTrackEnded); }catch(e){}
+      });
+    }
+
+    var onVideoEnded=function(){ markInterrupted(); };
+    var onVideoEmptied=function(){ setWaiting(); };
+    video.addEventListener('ended',onVideoEnded);
+    video.addEventListener('emptied',onVideoEmptied);
+    watch.cleanup.push(function(){
+      video.removeEventListener('ended',onVideoEnded);
+      video.removeEventListener('emptied',onVideoEmptied);
+    });
+
+    var requestFrame=video.requestVideoFrameCallback || video.webkitRequestVideoFrameCallback;
+    var cancelFrame=video.cancelVideoFrameCallback || video.webkitCancelVideoFrameCallback;
+    if(requestFrame){
+      var scheduleFrame=function(){
+        if(!isCurrent()) return;
+        watch.frameId=requestFrame.call(video,function(){
+          watch.frameId=null;
+          if(!isCurrent()) return;
+          markFrame();
+          scheduleFrame();
+        });
+      };
+      if(cancelFrame){
+        watch.cancelFrame=function(){
+          if(watch.frameId===null) return;
+          cancelFrame.call(video,watch.frameId);
+          watch.frameId=null;
+        };
+      }
+      scheduleFrame();
+    }else{
+      var onTimeUpdate=function(){
+        if(!isCurrent()) return;
+        if(video.currentTime>watch.lastTime+0.005 &&
+           video.readyState>=2 && video.videoWidth>0 &&
+           !video.paused && !video.ended){
+          watch.lastTime=video.currentTime;
+          markFrame();
+        }
+      };
+      video.addEventListener('timeupdate',onTimeUpdate);
+      watch.cleanup.push(function(){ video.removeEventListener('timeupdate',onTimeUpdate); });
+    }
+
+    watch.timer=setInterval(function(){
+      if(!isCurrent()){
+        self.stopVideoWatch();
+        return;
+      }
+      var now=Date.now();
+      if(video.readyState<2 || video.videoWidth<=0 || video.ended){
+        if(self.live) setWaiting();
+      }
+      if(video.paused && !video.ended && now-watch.lastPlayAt>=1000){
+        watch.lastPlayAt=now;
+        video.play().catch(function(){});
+      }
+      if(document.hidden) return;
+      if(self.live && now-watch.lastFrameAt>=VIDEO_STALL_MS){
+        setWaiting();
+        log('机位 '+self.id+' 视频帧已停止');
+      }
+      var waited=watch.lastFrameAt>0 ? now-watch.lastFrameAt : now-watch.startedAt;
+      if(waited>=VIDEO_STALL_MS && now-watch.lastForceAt>=5000){
+        watch.lastForceAt=now;
+        forceIDR(self.id);
+      }
+      if(waited>=VIDEO_WAIT_TIMEOUT_MS){
+        self.live=false;
+        self.setSt('err','超时重连');
+        self.scheduleReconnect(self.connectToken);
+      }
+    },250);
+  };
+
+  this.flushCandidates=async function(){
+    while(self.pendingCandidates.length){
+      var candidate=self.pendingCandidates.shift();
+      try{
+        await self.pc.addIceCandidate(new RTCIceCandidate({
+          candidate:'a='+candidate,sdpMid:'0',sdpMLineIndex:0
+        }));
+      }catch(e){}
+    }
   };
 
   this.handleOffer=async function(sdp){
     try{
       await self.pc.setRemoteDescription({type:'offer',sdp:sdp});
-      while(self.cQ.length){let c=self.cQ.shift();try{await self.pc.addIceCandidate(new RTCIceCandidate({candidate:'a='+c,sdpMid:'0',sdpMLineIndex:0}))}catch(e){}}
-      let ans=await self.pc.createAnswer();await self.pc.setLocalDescription(ans);
-      await Promise.race([new Promise(r=>{if(self.pc.iceGatheringState==='complete')r();else self.pc.onicegatheringstatechange=()=>{if(self.pc.iceGatheringState==='complete')r()}}),new Promise(r=>setTimeout(r,6000))]);
-      self.post({type:'answer',sdp:self.pc.localDescription.sdp});
-    }catch(err){log('SDP '+self.id+': '+err)}
-  };
-
-  this.handleCandidate=function(c){
-    if(!self.pc||!self.pc.remoteDescription){self.cQ.push(c);return}
-    try{self.pc.addIceCandidate(new RTCIceCandidate({candidate:'a='+c,sdpMid:'0',sdpMLineIndex:0})).catch(e=>{})}catch(e){}
-  };
-
-  this.post=async function(d){
-    try{await fetch(self.baseURL+'/webrtc/signal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)})}catch(e){}
-  };
-}
-
-// ── Global ──
-// Detect own IP from page URL, pick camera B as the other P4
-const MY_IP = window.location.hostname;
-const CAM_B_IP = (MY_IP === '192.168.4.10') ? '192.168.4.11' : '192.168.4.10';
-let camA=new Cam('A',''), camB=new Cam('B',CAM_B_IP);
-// Note: Cam uses .baseURL internally; CAM_B_IP cross-origin handled by constructor
-function log(m){console.log(m);let e=document.getElementById('log');if(e)e.textContent=m}
-
-// ── Init both cameras ──
-camA.connect(); camB.connect();
-
-// ── 相机切换 (纯UI, 不碰WebRTC) ──
-function switchCam(dir){
-  let ids=['A','B'], idx=ids.indexOf(activeCam||'A'), newId=ids[(idx+dir+2)%2];
-  if(newId===activeCam) return;
-  activeCam=newId;
-  document.getElementById('vidTrack').classList.toggle('atB', newId==='B');
-  document.getElementById('camLabel').textContent='📷 相机'+newId;
-  document.querySelector('#camCtrl h3').innerHTML='<span class="arrow">▼</span> 📷 相机'+newId+'控制';
-  document.querySelector('#encCtrl h3').innerHTML='<span class="arrow">▼</span> 🎬 相机'+newId+'编码';
-}
-let activeCam='A';
-document.addEventListener('keydown',function(e){
-  if(e.key==='ArrowLeft'){e.preventDefault();switchCam(-1)}
-  if(e.key==='ArrowRight'){e.preventDefault();switchCam(1)}
-});
-
-// Mobile: user tap forces both videos to play (autoplay policy workaround)
-document.body.addEventListener('click',()=>{
-  [document.getElementById('vA'),document.getElementById('vB')].forEach(v=>{
-    if(v&&v.srcObject) v.play().catch(()=>{});
-  });
-}, {once:false});
-
-// ── 控制面板 (根据activeCam切换相机) ──
-let camDebounceA={},camCacheA={},camDebounceB={},camCacheB={};
-let encDebounceA={},encDebounceB={};
-function togglePanel(id){document.getElementById(id).classList.toggle('collapsed')}
-function apiURL(path){return activeCam==='A'?path:'http://'+CAM_B_IP+path}
-
-async function fetchCam(){
-  try{
-    let r=await fetch(apiURL('/camera/status'));if(!r.ok)return;let d=await r.json();
-    if(!d.controls)return;
-    let cache=activeCam==='A'?camCacheA:camCacheB;
-    let h='',L={exposure:'曝光时间 (×100µs)'};
-    for(let c of d.controls){
-      cache[c.cid]={value:c.value,min:c.min,max:c.max,step:c.step};
-      let lb=L[c.cid]||c.desc;
-      h+=`<div class="ctrlRow"><label>${lb} <span id="v_${c.cid}">${c.value}</span></label><input type="range" id="s_${c.cid}" min="${c.min}" max="${c.max}" step="${c.step}" value="${c.value}" oninput="onCamVal('${c.cid}',this.value)"></div>`;
+      await self.flushCandidates();
+      var answer=await self.pc.createAnswer();
+      await self.pc.setLocalDescription(answer);
+      await Promise.race([
+        new Promise(function(resolve){
+          if(self.pc.iceGatheringState==='complete') resolve();
+          else self.pc.onicegatheringstatechange=function(){
+            if(self.pc.iceGatheringState==='complete') resolve();
+          };
+        }),
+        new Promise(function(resolve){ setTimeout(resolve,6000); })
+      ]);
+      if(self.pc && self.pc.localDescription){
+        self.post({type:'answer',sdp:self.pc.localDescription.sdp});
+      }
+    }catch(err){
+      log('机位 '+self.id+' SDP 协商失败');
     }
-    document.getElementById('camBody').innerHTML=h;
-  }catch(e){}
+  };
+
+  this.handleCandidate=function(candidate){
+    if(!self.pc || !self.pc.remoteDescription){
+      self.pendingCandidates.push(candidate);
+      return;
+    }
+    try{
+      self.pc.addIceCandidate(new RTCIceCandidate({
+        candidate:'a='+candidate,sdpMid:'0',sdpMLineIndex:0
+      })).catch(function(){});
+    }catch(e){}
+  };
+
+  this.post=async function(data){
+    try{
+      await fetch(self.baseURL+'/webrtc/signal',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(data)
+      });
+    }catch(e){}
+  };
 }
-function onCamVal(id,v){
-  document.getElementById('v_'+id).textContent=v;
-  let db=activeCam==='A'?camDebounceA:camDebounceB;
-  if(db[id])clearTimeout(db[id]);
-  db[id]=setTimeout(()=>postCam(id,parseInt(v)),150);
+
+// ── Camera selection and addressing ──
+var BOARD_CONFIG={mode:'single',local:'A'};
+var CAM_IP={A:'192.168.4.10',B:'192.168.4.11'};
+var camA=null;
+var camB=null;
+var activeCam='A';
+
+function hasCamera(id){
+  return id==='A' ? !!camA : (id==='B' && !!camB);
 }
-async function postCam(cid,v){
+function applyBoardConfig(config){
+  var dual=!!(config && config.mode==='dual');
+  var local=dual && config.local==='B' ? 'B' : 'A';
+  BOARD_CONFIG={mode:dual?'dual':'single',local:local};
+  camA=new Cam('A',local==='A' ? '' : CAM_IP.A);
+  camB=dual ? new Cam('B',local==='B' ? '' : CAM_IP.B) : null;
+  $('viewport').classList.toggle('single',!dual);
+  $('tabB').hidden=!dual;
+  $('boxB').hidden=!dual;
+  $('modeChip').textContent=dual ? '双机位' : '单机位';
+}
+function camURL(id,path){
+  var cam=id==='B' ? camB : camA;
+  return (cam ? cam.baseURL : '')+path;
+}
+
+function setActiveCam(id){
+  if(!hasCamera(id)) return;
+  var changed=id!==activeCam;
+  activeCam=id;
+
+  ['A','B'].forEach(function(key){
+    var tab=$('tab'+key);
+    var selected=key===id;
+    tab.classList.toggle('active',selected);
+    tab.setAttribute('aria-selected',String(selected));
+    tab.tabIndex=selected?0:-1;
+  });
+  $('vidTrack').classList.toggle('atB',id==='B');
+  $('camCaption').textContent='CAM '+id;
+  $('settingsCam').textContent='机位 '+id;
+
+  renderCameraControls(id);
+  renderEncoderState(id);
+  if(changed){
+    fetchCam(id);
+    fetchEnc(id);
+  }
+}
+function switchCam(direction){
+  if(BOARD_CONFIG.mode!=='dual') return;
+  var ids=['A','B'];
+  var index=ids.indexOf(activeCam||'A');
+  var next=ids[(index+direction+ids.length)%ids.length];
+  setActiveCam(next);
+}
+
+$('tabA').addEventListener('click',function(){setActiveCam('A');});
+$('tabB').addEventListener('click',function(){setActiveCam('B');});
+
+// ── Camera sensor controls ──
+var camCache={A:null,B:null};
+var camFetchState={A:'idle',B:'idle'};
+var debounceTimers={};
+var CAMERA_LABELS={
+  exposure:{name:'曝光时间',unit:'×100 µs'}
+};
+function cameraLabel(cid){ return CAMERA_LABELS[cid] || {name:cid,unit:''}; }
+function resultText(result){
+  if(result==='unsupported') return '设备不支持';
+  if(result==='ioerr') return '写入失败';
+  if(result==='error') return '未就绪';
+  if(result==='bad_json') return '请求格式错误';
+  return result||'失败';
+}
+function setRangeFill(input){
+  if(!input) return;
+  var min=Number(input.min||0);
+  var max=Number(input.max||100);
+  var value=Number(input.value);
+  var percent=max===min ? 0 : ((value-min)/(max-min))*100;
+  input.style.setProperty('--p',Math.max(0,Math.min(100,percent))+'%');
+}
+function debounce(key,fn,delay){
+  if(debounceTimers[key]) clearTimeout(debounceTimers[key]);
+  debounceTimers[key]=setTimeout(function(){
+    delete debounceTimers[key];
+    fn();
+  },delay);
+}
+function renderCameraControls(cam){
+  var box=$('camBody');
+  box.replaceChildren();
+  var data=camCache[cam];
+  if(!data || !Array.isArray(data.controls) || data.controls.length===0){
+    var note=document.createElement('div');
+    note.className='empty-note';
+    note.textContent=camFetchState[cam]==='error' ? '未获取到相机参数' : '正在读取相机参数…';
+    box.appendChild(note);
+    return;
+  }
+  data.controls.forEach(function(control){
+    var meta=cameraLabel(control.cid);
+    var row=document.createElement('div');
+    row.className='ctrlRow';
+
+    var label=document.createElement('label');
+    label.htmlFor='s_'+control.cid;
+    var name=document.createElement('span');
+    name.className='control-name';
+    name.textContent=meta.name+(meta.unit ? ' · '+meta.unit : '');
+    var output=document.createElement('output');
+    output.className='control-value';
+    output.id='v_'+control.cid;
+    output.htmlFor='s_'+control.cid;
+    output.textContent=String(control.value);
+    label.appendChild(name);
+    label.appendChild(output);
+
+    var input=document.createElement('input');
+    input.type='range';
+    input.id='s_'+control.cid;
+    input.min=control.min;
+    input.max=control.max;
+    input.step=control.step;
+    input.value=control.value;
+    input.setAttribute('aria-label',meta.name);
+    setRangeFill(input);
+    input.addEventListener('input',function(){
+      output.textContent=input.value;
+      setRangeFill(input);
+      debounce('cam:'+cam+':'+control.cid,function(){
+        postCameraValue(cam,control.cid,Number(input.value));
+      },150);
+    });
+
+    row.appendChild(label);
+    row.appendChild(input);
+    box.appendChild(row);
+  });
+}
+function applyCameraValue(cam,cid,value){
+  if(cam!==activeCam) return;
+  var input=$('s_'+cid);
+  var output=$('v_'+cid);
+  if(input){ input.value=value; setRangeFill(input); }
+  if(output) output.textContent=String(value);
+}
+async function fetchCam(cam){
+  var target=cam||activeCam;
+  if(camFetchState[target]!=='ready'){
+    camFetchState[target]='loading';
+    if(target===activeCam) renderCameraControls(target);
+  }
   try{
-    let r=await fetch(apiURL('/camera/control'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cid:cid,value:v})});
-    let d=await r.json();
-    let cache=activeCam==='A'?camCacheA:camCacheB;
-    if(d.result!=='ok'){log('Cam: '+cid+' '+d.result);
-      if(cache[cid]){document.getElementById('v_'+cid).textContent=cache[cid].value;document.getElementById('s_'+cid).value=cache[cid].value;}
-    }else cache[cid].value=d.value;
-  }catch(e){}
+    var response=await fetch(camURL(target,'/camera/status'));
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    var data=await response.json();
+    if(!data || !Array.isArray(data.controls)) throw new Error('invalid status');
+    camCache[target]={camera:data.camera||'OV5647',controls:data.controls};
+    camFetchState[target]='ready';
+    if(target===activeCam) renderCameraControls(target);
+  }catch(err){
+    camFetchState[target]='error';
+    if(target===activeCam) renderCameraControls(target);
+    log('机位 '+target+' 相机参数读取失败');
+  }
 }
-
-function onEncVal(cmd,v){
-  document.getElementById('v_'+cmd).textContent=v;
-  let db=activeCam==='A'?encDebounceA:encDebounceB;
-  if(db[cmd])clearTimeout(db[cmd]);
-  db[cmd]=setTimeout(()=>postEnc(cmd,cmd==='bitrate'?parseInt(v)*1000000:parseInt(v)),200);
-}
-async function postEnc(cmd,v){
-  try{let r=await fetch(apiURL('/encoder/control'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd,value:v})});let d=await r.json();if(d.result!=='ok')log('Enc: '+d.result)}catch(e){}
-}
-async function forceIDR(){
-  try{let r=await fetch(apiURL('/encoder/control'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:'force_idr'})});let d=await r.json();if(d.result==='ok')log('IDR done')}catch(e){}
-}
-async function fetchEnc(){
+async function postCameraValue(cam,cid,value){
+  var cached=camCache[cam] && camCache[cam].controls.find(function(control){return control.cid===cid;});
   try{
-    let r=await fetch(apiURL('/encoder/status'));if(!r.ok)return;let d=await r.json();
-    if(d.bitrate){let m=d.bitrate/1000000;document.getElementById('s_bitrate').value=m;document.getElementById('v_bitrate').textContent=m}
-    if(d.gop){document.getElementById('s_gop').value=d.gop;document.getElementById('v_gop').textContent=d.gop}
-  }catch(e){}
+    var response=await fetch(camURL(cam,'/camera/control'),{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({cid:cid,value:value})
+    });
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    var data=await response.json();
+    if(data.result!=='ok'){
+      if(cached) applyCameraValue(cam,cid,cached.value);
+      log('机位 '+cam+' '+cameraLabel(cid).name+'设置未生效：'+resultText(data.result));
+      return;
+    }
+    if(cached && typeof data.value==='number'){
+      cached.value=data.value;
+      applyCameraValue(cam,cid,data.value);
+    }
+    log('机位 '+cam+' '+cameraLabel(cid).name+'已设为 '+data.value);
+  }catch(err){
+    if(cached) applyCameraValue(cam,cid,cached.value);
+    log('机位 '+cam+' 相机参数写入失败');
+  }
+}
+// ── Encoder controls ──
+var encCache={A:{bitrate:6,gop:15},B:{bitrate:6,gop:15}};
+function updateSettingsSummary(){
+  $('settingsSummary').textContent='机位 '+activeCam+' · '+$('s_bitrate').value+' Mbps · GOP '+$('s_gop').value;
+}
+function renderEncoderState(cam){
+  var enc=encCache[cam] || {bitrate:6,gop:15};
+  if(cam===activeCam){
+    $('s_bitrate').value=enc.bitrate;
+    $('s_gop').value=enc.gop;
+  }
+  $('v_bitrate').textContent=enc.bitrate+' Mbps';
+  $('v_gop').textContent=enc.gop+' 帧';
+  setRangeFill($('s_bitrate'));
+  setRangeFill($('s_gop'));
+  updateSettingsSummary();
+}
+function clamp(value,min,max){
+  return Math.max(min,Math.min(max,Number(value)));
+}
+async function fetchEnc(cam){
+  var target=cam||activeCam;
+  try{
+    var response=await fetch(camURL(target,'/encoder/status'));
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    var data=await response.json();
+    if(data.status!=='ok' || typeof data.bitrate!=='number') throw new Error('encoder unavailable');
+    var bitrate=clamp(Math.round(data.bitrate/1000000),2,15);
+    var gop=clamp(Math.round(data.gop),5,60);
+    encCache[target]={bitrate:bitrate,gop:gop};
+    if(target===activeCam) renderEncoderState(target);
+  }catch(err){
+    log('机位 '+target+' 编码器状态读取失败');
+  }
+}
+function onEncVal(cmd,value){
+  var output=$('v_'+cmd);
+  if(output) output.textContent=cmd==='bitrate' ? value+' Mbps' : value+' 帧';
+  setRangeFill($('s_'+cmd));
+  updateSettingsSummary();
+  var cam=activeCam;
+  var numeric=Number(value);
+  var payload=cmd==='bitrate' ? numeric*1000000 : numeric;
+  debounce('enc:'+cam+':'+cmd,function(){
+    postEncoder(cam,cmd,payload);
+  },200);
+}
+async function postEncoder(cam,cmd,value){
+  try{
+    var response=await fetch(camURL(cam,'/encoder/control'),{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({cmd:cmd,value:value})
+    });
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    var data=await response.json();
+    if(data.result!=='ok') throw new Error(resultText(data.result));
+    if(cmd==='bitrate' && typeof data.value==='number'){
+      encCache[cam].bitrate=clamp(Math.round(data.value/1000000),2,15);
+    }else if(cmd==='gop' && typeof data.value==='number'){
+      encCache[cam].gop=clamp(Math.round(data.value),5,60);
+    }
+    if(cam===activeCam) renderEncoderState(cam);
+    log('机位 '+cam+' '+(cmd==='bitrate'?'码率':'关键帧间隔')+'已更新');
+  }catch(err){
+    if(cam===activeCam) renderEncoderState(cam);
+    log('机位 '+cam+' 编码设置失败：'+(err.message||'请求失败'));
+  }
+}
+var idrResetTimer=null;
+function flashIdrButton(){
+  var button=$('idrBtn');
+  var label=button.querySelector('.action-label');
+  button.classList.add('is-done');
+  label.textContent='已发送';
+  if(idrResetTimer) clearTimeout(idrResetTimer);
+  idrResetTimer=setTimeout(function(){
+    button.classList.remove('is-done');
+    label.textContent='刷新关键帧';
+  },900);
+}
+async function forceIDR(cam){
+  var target=cam||activeCam;
+  try{
+    var response=await fetch(camURL(target,'/encoder/control'),{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({cmd:'force_idr'})
+    });
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    var data=await response.json();
+    if(data.result!=='ok') throw new Error(resultText(data.result));
+    log('机位 '+target+' 已请求刷新关键帧');
+    if(target===activeCam) flashIdrButton();
+  }catch(err){
+    log('机位 '+target+' 刷新关键帧失败：'+(err.message||'请求失败'));
+  }
 }
 
-setTimeout(fetchCam,3000);setTimeout(fetchEnc,3500);
+$('s_bitrate').addEventListener('input',function(){onEncVal('bitrate',this.value);});
+$('s_gop').addEventListener('input',function(){onEncVal('gop',this.value);});
+$('idrBtn').addEventListener('click',function(){forceIDR(activeCam);});
+$('settingsToggle').addEventListener('click',function(){togglePanel('settingsPanel');});
+var compactLandscape=window.matchMedia('(orientation: landscape) and (max-height: 600px) and (min-width: 640px)');
+function togglePanel(panelId){
+  var panel=$(panelId);
+  if(!panel) return;
+  var collapsed=panel.classList.toggle('collapsed');
+  var body=panel.querySelector('.settings-body');
+  var toggle=panel.querySelector('.settings-toggle');
+  if(body) body.hidden=collapsed;
+  if(toggle) toggle.setAttribute('aria-expanded',String(!collapsed));
+  if(compactLandscape.matches){
+    var side=panel.closest('.side-panel');
+    if(side){
+      requestAnimationFrame(function(){
+        var targetTop=panel.getBoundingClientRect().top-side.getBoundingClientRect().top+side.scrollTop;
+        side.scrollTop=collapsed ? 0 : targetTop;
+      });
+    }
+  }
+  if(!collapsed){
+    fetchCam(activeCam);
+    fetchEnc(activeCam);
+  }
+}
 
-// ── 虚拟摇杆 ──
-var joyCanvas=document.getElementById('joyCanvas');
+// ── Virtual joystick and action button ──
+var joyCanvas=$('joyCanvas');
 var joyCtx=joyCanvas.getContext('2d');
-var joyX=0,joyY=0,joyActive=false,joySendTimer=null;
-function joyR(){return joyCanvas.getBoundingClientRect().width/2}
-function joyKr(){return Math.round(joyR()*28/90)}
-function drawJoy(){
-  var r=joyR(),kr=joyKr();
-  joyCtx.clearRect(0,0,joyCanvas.width,joyCanvas.height);
-  joyCtx.save();joyCtx.scale(joyCanvas.width/(r*2),joyCanvas.height/(r*2));
-  joyCtx.beginPath();joyCtx.arc(r,r,r-8,0,Math.PI*2);
-  joyCtx.fillStyle='#111';joyCtx.fill();
-  joyCtx.strokeStyle='#333';joyCtx.lineWidth=2;joyCtx.stroke();
-  joyCtx.strokeStyle='#222';joyCtx.lineWidth=1;
-  joyCtx.beginPath();joyCtx.moveTo(r,8);joyCtx.lineTo(r,r*2-8);joyCtx.stroke();
-  joyCtx.beginPath();joyCtx.moveTo(8,r);joyCtx.lineTo(r*2-8,r);joyCtx.stroke();
-  var kx=r+(joyX/100)*(r-kr-4),ky=r-(joyY/100)*(r-kr-4);
-  joyCtx.beginPath();joyCtx.arc(kx,ky,kr,0,Math.PI*2);
-  joyCtx.fillStyle=joyActive?'#27ae60':'#555';joyCtx.fill();
-  joyCtx.strokeStyle='#888';joyCtx.lineWidth=2;joyCtx.stroke();
-  joyCtx.restore();
-  document.getElementById('joyLabel').textContent='🎮 摇杆 X:'+joyX+' Y:'+joyY+(joyActive?'':' (松手)');
-}
+var joyX=0;
+var joyY=0;
+var joyActive=false;
+var joySendTimer=null;
+var pointerDriving=false;
+var pressedKeys=new Set();
 var btnState=0;
-function toggleBtn(){
-  btnState=btnState?0:1;
-  var b=document.getElementById('joyBtn');
-  b.textContent='🔧 按钮: '+(btnState?'开':'关');
-  b.className='toggle-btn '+(btnState?'toggle-on':'toggle-off');
-  sendJoy();
+var TAU=Math.PI*2;
+
+function joyMetrics(){
+  var rect=joyCanvas.getBoundingClientRect();
+  var radius=rect.width/2;
+  var knob=radius*0.245;
+  return {rect:rect,r:radius,knob:knob,max:radius-knob-10};
 }
-function sendJoy(){
-  fetch('/joystick',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x:joyX,y:joyY,active:joyActive,btn:btnState})}).catch(function(){});
+function drawJoy(){
+  var size=joyCanvas.clientWidth;
+  if(!size) return;
+  var ratio=joyCanvas.width/size;
+  var ctx=joyCtx;
+  var r=size/2;
+  var kr=r*0.245;
+  var max=r-kr-10;
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  ctx.clearRect(0,0,size,size);
+
+  var face=ctx.createRadialGradient(r*.76,r*.72,r*.08,r,r,r);
+  face.addColorStop(0,'#161c1c');
+  face.addColorStop(1,'#090c0d');
+  ctx.beginPath();
+  ctx.arc(r,r,r-1.5,0,TAU);
+  ctx.fillStyle=face;
+  ctx.fill();
+  ctx.lineWidth=1;
+  ctx.strokeStyle='rgba(238,244,228,.12)';
+  ctx.stroke();
+
+  for(var i=0;i<48;i++){
+    var angle=(i/48)*TAU-Math.PI/2;
+    var major=i%6===0;
+    var outer=r-7;
+    var inner=outer-(major?7:3);
+    ctx.beginPath();
+    ctx.moveTo(r+Math.cos(angle)*inner,r+Math.sin(angle)*inner);
+    ctx.lineTo(r+Math.cos(angle)*outer,r+Math.sin(angle)*outer);
+    ctx.strokeStyle=major ? 'rgba(238,244,228,.25)' : 'rgba(238,244,228,.1)';
+    ctx.lineWidth=major ? 1.35 : 1;
+    ctx.stroke();
+  }
+
+  [0.36,0.68].forEach(function(scale){
+    ctx.beginPath();
+    ctx.arc(r,r,r*scale,0,TAU);
+    ctx.strokeStyle='rgba(238,244,228,.055)';
+    ctx.lineWidth=1;
+    ctx.stroke();
+  });
+
+  ctx.beginPath();
+  ctx.moveTo(r,r-(r-18));
+  ctx.lineTo(r,r+(r-18));
+  ctx.moveTo(r-(r-18),r);
+  ctx.lineTo(r+(r-18),r);
+  ctx.strokeStyle='rgba(238,244,228,.055)';
+  ctx.lineWidth=1;
+  ctx.stroke();
+
+  if(joyActive){
+    ctx.beginPath();
+    ctx.arc(r,r,r-14,0,TAU);
+    ctx.strokeStyle='rgba(216,255,79,.22)';
+    ctx.lineWidth=1;
+    ctx.stroke();
+  }
+
+  var kx=r+(joyX/100)*max;
+  var ky=r-(joyY/100)*max;
+  ctx.save();
+  ctx.shadowColor=joyActive ? 'rgba(216,255,79,.42)' : 'rgba(0,0,0,.62)';
+  ctx.shadowBlur=joyActive ? 18 : 12;
+  ctx.shadowOffsetY=joyActive ? 0 : 5;
+  var knob=ctx.createLinearGradient(kx-kr,ky-kr,kx+kr,ky+kr);
+  if(joyActive){
+    knob.addColorStop(0,'#efffa9');
+    knob.addColorStop(1,'#c7ed43');
+  }else{
+    knob.addColorStop(0,'#3a4441');
+    knob.addColorStop(1,'#161b1b');
+  }
+  ctx.beginPath();
+  ctx.arc(kx,ky,kr,0,TAU);
+  ctx.fillStyle=knob;
+  ctx.fill();
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(kx,ky,kr,0,TAU);
+  ctx.strokeStyle=joyActive ? 'rgba(255,255,255,.6)' : 'rgba(255,255,255,.16)';
+  ctx.lineWidth=1.2;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(kx,ky,kr*.55,0,TAU);
+  ctx.strokeStyle=joyActive ? 'rgba(16,20,6,.22)' : 'rgba(255,255,255,.075)';
+  ctx.lineWidth=1;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(kx,ky,Math.max(2,kr*.13),0,TAU);
+  ctx.fillStyle=joyActive ? 'rgba(16,20,6,.46)' : 'rgba(255,255,255,.2)';
+  ctx.fill();
+
+  renderJoyReadout();
 }
-function setJoy(px,py){
-  var rect=joyCanvas.getBoundingClientRect(),r=joyR(),kr=joyKr();
-  var cx=px-rect.left-r,cy=py-rect.top-r;
-  var dist=Math.sqrt(cx*cx+cy*cy),max=r-kr-4;
-  if(dist>max){cx=cx/dist*max;cy=cy/dist*max}
-  joyX=Math.round(cx/max*100);joyY=Math.round(-cy/max*100);
-  joyX=Math.max(-100,Math.min(100,joyX));joyY=Math.max(-100,Math.min(100,joyY));
+function sizeJoyCanvas(){
+  var size=joyCanvas.getBoundingClientRect().width || 226;
+  var dpr=Math.min(window.devicePixelRatio||1,2);
+  var pixels=Math.max(1,Math.round(size*dpr));
+  if(joyCanvas.width!==pixels || joyCanvas.height!==pixels){
+    joyCanvas.width=pixels;
+    joyCanvas.height=pixels;
+  }
   drawJoy();
 }
-function joyDown(e){e.preventDefault();joyActive=true;var p=e.touches?e.touches[0]:e;setJoy(p.clientX,p.clientY);if(!joySendTimer)joySendTimer=setInterval(sendJoy,100)}
-function joyMove(e){if(!joyActive)return;e.preventDefault();var p=e.touches?e.touches[0]:e;setJoy(p.clientX,p.clientY)}
-function joyUp(e){if(!joyActive)return;e.preventDefault();joyActive=false;joyX=0;joyY=0;drawJoy();sendJoy();if(joySendTimer){clearInterval(joySendTimer);joySendTimer=null}}
-joyCanvas.addEventListener('touchstart',joyDown,{passive:false});
-joyCanvas.addEventListener('touchmove',joyMove,{passive:false});
-joyCanvas.addEventListener('touchend',joyUp);
-joyCanvas.addEventListener('touchcancel',joyUp);
-joyCanvas.addEventListener('mousedown',joyDown);
-joyCanvas.addEventListener('mousemove',joyMove);
-joyCanvas.addEventListener('mouseup',joyUp);
-joyCanvas.addEventListener('mouseleave',joyUp);
-// 键盘WASD摇杆
-document.addEventListener('keydown',function(e){
-  switch(e.key){case'w':case'W':e.preventDefault();joyX=0;joyY=100;joyActive=true;drawJoy();if(!joySendTimer)joySendTimer=setInterval(sendJoy,100);break;
-    case's':case'S':e.preventDefault();joyX=0;joyY=-100;joyActive=true;drawJoy();if(!joySendTimer)joySendTimer=setInterval(sendJoy,100);break;
-    case'a':case'A':e.preventDefault();joyX=-100;joyY=0;joyActive=true;drawJoy();if(!joySendTimer)joySendTimer=setInterval(sendJoy,100);break;
-    case'd':case'D':e.preventDefault();joyX=100;joyY=0;joyActive=true;drawJoy();if(!joySendTimer)joySendTimer=setInterval(sendJoy,100);break}});
-document.addEventListener('keyup',function(e){
-  if(['w','W','s','S','a','A','d','D'].indexOf(e.key)>=0){e.preventDefault();joyX=0;joyY=0;joyActive=false;drawJoy();sendJoy();if(joySendTimer){clearInterval(joySendTimer);joySendTimer=null}}});
-drawJoy();
+function axisText(value){
+  var rounded=Math.round(value);
+  var sign=rounded>0 ? '+' : rounded<0 ? '−' : ' ';
+  return sign+String(Math.abs(rounded)).padStart(3,'0');
+}
+function renderJoyReadout(){
+  $('joyXVal').textContent=axisText(joyX);
+  $('joyYVal').textContent=axisText(joyY);
+  var chip=$('joyState');
+  var text=$('joyStateText');
+  chip.classList.toggle('active',joyActive);
+  chip.classList.toggle('armed',!joyActive && !!btnState);
+  text.textContent=joyActive ? '输出中' : (btnState ? '按钮开启' : '待命');
+}
+function renderButtonState(){
+  var on=!!btnState;
+  $('joyBtn').setAttribute('aria-pressed',String(on));
+  $('joyBtnText').textContent=on ? '按钮开启' : '按钮关闭';
+}
+function startJoyLoop(){
+  if(!joySendTimer) joySendTimer=setInterval(sendJoy,100);
+}
+function stopJoyLoop(){
+  if(joySendTimer){ clearInterval(joySendTimer); joySendTimer=null; }
+}
+function sendJoy(){
+  fetch('/joystick',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({x:joyX,y:joyY,active:joyActive,btn:btnState})
+  }).catch(function(){});
+}
+function releaseJoystick(){
+  joyActive=false;
+  joyX=0;
+  joyY=0;
+  stopJoyLoop();
+  drawJoy();
+  renderJoyReadout();
+  sendJoy();
+}
+function toggleBtn(){
+  btnState=btnState ? 0 : 1;
+  renderButtonState();
+  renderJoyReadout();
+  sendJoy();
+}
+$('joyBtn').addEventListener('click',toggleBtn);
+
+function setJoy(px,py){
+  var metrics=joyMetrics();
+  var cx=px-metrics.rect.left-metrics.r;
+  var cy=py-metrics.rect.top-metrics.r;
+  var distance=Math.sqrt(cx*cx+cy*cy);
+  if(distance>metrics.max){
+    cx=cx/distance*metrics.max;
+    cy=cy/distance*metrics.max;
+  }
+  joyX=clamp(Math.round(cx/metrics.max*100),-100,100);
+  joyY=clamp(Math.round(-cy/metrics.max*100),-100,100);
+  drawJoy();
+}
+function joyDown(event){
+  if(event.pointerType==='mouse' && event.button!==0) return;
+  event.preventDefault();
+  pointerDriving=true;
+  try{ joyCanvas.setPointerCapture(event.pointerId); }catch(e){}
+  setJoy(event.clientX,event.clientY);
+  joyActive=true;
+  startJoyLoop();
+  drawJoy();
+  renderJoyReadout();
+}
+function joyMove(event){
+  if(!pointerDriving) return;
+  event.preventDefault();
+  setJoy(event.clientX,event.clientY);
+}
+function joyUp(event){
+  if(!pointerDriving) return;
+  event.preventDefault();
+  pointerDriving=false;
+  try{
+    if(event.pointerId!==undefined && joyCanvas.hasPointerCapture(event.pointerId)){
+      joyCanvas.releasePointerCapture(event.pointerId);
+    }
+  }catch(e){}
+  if(pressedKeys.size) updateKeyboardJoy();
+  else releaseJoystick();
+}
+joyCanvas.addEventListener('pointerdown',joyDown);
+joyCanvas.addEventListener('pointermove',joyMove);
+joyCanvas.addEventListener('pointerup',joyUp);
+joyCanvas.addEventListener('pointercancel',joyUp);
+joyCanvas.addEventListener('lostpointercapture',function(){
+  if(pointerDriving){
+    pointerDriving=false;
+    if(pressedKeys.size) updateKeyboardJoy();
+    else releaseJoystick();
+  }
+});
+
+var KEY_NAMES={w:'w',a:'a',s:'s',d:'d'};
+function setKeycap(key,down){
+  var caps=document.querySelectorAll('.key-hint .keycap[data-key="'+key+'"]');
+  caps.forEach(function(cap){cap.classList.toggle('down',down);});
+}
+function updateKeyboardJoy(){
+  if(pointerDriving) return;
+  if(!pressedKeys.size){
+    releaseJoystick();
+    return;
+  }
+  var dx=(pressedKeys.has('d')?1:0)-(pressedKeys.has('a')?1:0);
+  var dy=(pressedKeys.has('w')?1:0)-(pressedKeys.has('s')?1:0);
+  var magnitude=Math.sqrt(dx*dx+dy*dy);
+  if(magnitude>1){
+    dx/=magnitude;
+    dy/=magnitude;
+  }
+  joyX=Math.round(dx*100);
+  joyY=Math.round(dy*100);
+  joyActive=true;
+  startJoyLoop();
+  drawJoy();
+  renderJoyReadout();
+}
+function clearControlInputs(){
+  pressedKeys.clear();
+  document.querySelectorAll('.key-hint .keycap[data-key]').forEach(function(cap){cap.classList.remove('down');});
+  pointerDriving=false;
+  if(joyActive) releaseJoystick();
+}
+
+window.addEventListener('keydown',function(event){
+  if(event.ctrlKey || event.metaKey || event.altKey || isFormField(event.target)) return;
+  var key=event.key.toLowerCase();
+  if(event.key==='ArrowLeft'){
+    event.preventDefault();
+    switchCam(-1);
+    return;
+  }
+  if(event.key==='ArrowRight'){
+    event.preventDefault();
+    switchCam(1);
+    return;
+  }
+  if(KEY_NAMES[key]){
+    event.preventDefault();
+    if(!pressedKeys.has(key)){
+      pressedKeys.add(key);
+      setKeycap(key,true);
+      updateKeyboardJoy();
+    }
+  }
+});
+window.addEventListener('keyup',function(event){
+  var key=event.key.toLowerCase();
+  if(!KEY_NAMES[key]) return;
+  pressedKeys.delete(key);
+  setKeycap(key,false);
+  if(!pointerDriving){
+    if(pressedKeys.size) updateKeyboardJoy();
+    else releaseJoystick();
+  }
+});
+window.addEventListener('blur',clearControlInputs);
+document.addEventListener('visibilitychange',function(){
+  if(document.hidden) clearControlInputs();
+});
+
+// Autoplay workaround for mobile browsers.
+document.body.addEventListener('pointerdown',function(){
+  ['vA','vB'].forEach(function(id){
+    var video=$(id);
+    if(video && video.srcObject) video.play().catch(function(){});
+  });
+},{passive:true});
+
+// ── Boot ──
+if(window.ResizeObserver){
+  new ResizeObserver(sizeJoyCanvas).observe(joyCanvas);
+}
+window.addEventListener('resize',sizeJoyCanvas);
+renderButtonState();
+renderJoyReadout();
+async function startPage(){
+  var config={mode:'single',local:'A'};
+  try{
+    var response=await fetch('/board/config',{cache:'no-store'});
+    if(!response.ok) throw new Error('HTTP '+response.status);
+    config=await response.json();
+  }catch(err){
+    log('读取板卡模式失败，使用单机位');
+  }
+  applyBoardConfig(config);
+  setActiveCam('A');
+  sizeJoyCanvas();
+  camA.connect();
+  if(camB) camB.connect();
+  setTimeout(function(){ fetchCam(activeCam); },3000);
+  setTimeout(function(){ fetchEnc(activeCam); },3500);
+}
+startPage();
 </script>
 </body>
 </html>

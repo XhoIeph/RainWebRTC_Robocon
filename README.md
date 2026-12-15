@@ -1,74 +1,73 @@
-# RainWebRTC Robocon — 双路 H.264 WebRTC 图传
+# RainWebRTC Robocon
 
-两台 ESP32-P4 + OV5647 独立推流，通过独立 C5 SoftAP 路由器实现同页面双画面。
+ESP32-P4 + OV5647 的 H.264 WebRTC 图传工程，同一套源码提供单板默认版和双板 A/B 两个构建版本。
 
-## 架构
+## 版本与网络
+
+### 单板版（默认，课设使用）
 
 ```
-C5 (SoftAP 路由器, 192.168.4.1, 信道 149)
-├── P4 #1 (STA, 192.168.4.10) — 相机A
-├── P4 #2 (STA, 192.168.4.11) — 相机B
-└── 手机/电脑 (DHCP, 192.168.4.2+)
+P4 + 板载 C5 SoftAP：ROBOT_CAM，信道 149，192.168.4.1
+└── 手机/电脑：DHCP 自动获取
 ```
 
-- **P4 之间不通信**，各跑各的 WebRTC -> 无 SDIO 双 peer 压力
-- **手机直连两个 P4**，页面同时渲染两路 H.264
+- P4 输出单路 WebRTC，只提供物理机位 A。
+- 网页打开 `http://192.168.4.1`，只显示 A，不连接第二机位。
+- 不启动 CAM2、UDP 中继或 STA→C5 转发。
 
-## 性能（每路）
+### 双板版（A / B）
 
-| 项 | 值 |
-|------|------|
-| 摄像头 | OV5647 MIPI-CSI, 1280×960 → ISP 裁切 **1280×720 16:9** |
-| 编码器 | 硬件 H.264, 720p  **~45fps**, 6Mbps (网页可调 2-15Mbps) |
-| 推流 | WebRTC via esp_peer, ICE-Lite + DTLS-SRTP |
-| WiFi | 5.8GHz SoftAP Ch149 (CN 国家码) |
-| 工作时长 | **已连续运行 20+ 分钟稳定** |
-
-## 网页控制
-
-手机/PC 连 C5 的 `ROBOT_CAM` WiFi，打开 `http://192.168.4.10`（或 `.11`）
-
-- **两个视频框**：相机A（自身）+ 相机B（对端）
-- **各自独立控制**：曝光、码率、GOP、强制 IDR
-- 双路 `readyState` 追踪，卡住自动重刷
-
-## 构建与烧录
-
-### P4 固件（两个设备）
-
-```bash
-# 修改 main.cpp 中设备角色和 IP
-#define DEVICE_ROLE_STA
-// P4 #1: IP4_ADDR(&ip_info.ip, 192, 168, 4, 10)
-// P4 #2: IP4_ADDR(&ip_info.ip, 192, 168, 4, 11)
-
-idf.py build && idf.py -p COM8 flash    # P4 #1
-idf.py build && idf.py -p COM12 flash   # P4 #2
+```
+独立 C5_Router SoftAP：ROBOT_CAM，信道 149，192.168.4.1
+├── P4 A（静态 192.168.4.10）— 机位 A
+├── P4 B（静态 192.168.4.11）— 机位 B
+└── 手机/电脑：DHCP 192.168.4.4–192.168.4.9
 ```
 
-### C5 路由器固件（独立开发板）
+- 两块 P4 各自运行一路 WebRTC，浏览器直接连接两块板；板间不需要 UDP 中继。
+- 网页按固定物理编号显示 A、B：A 始终是 `.10`，B 始终是 `.11`。
+- 从 `.10` 或 `.11` 打开页面，都会同时连接本机和另一块板。
+- C5 软 AP 最多连接 4 个 STA；DHCP 池 `.4–.9` 留有 6 个地址，不会分配到 P4 的 `.10/.11`。
 
-参见同仓库 `C5_Router/` 目录：
+## 视频格式
 
-```bash
-cd C5_Router
-idf.py set-target esp32c5
-idf.py build && idf.py -p COM?? flash
+- 配置的 OV5647 模式为 MIPI RAW10 `1280×960`，当前 `esp_video` 未配置 ISP crop。
+- `main.cpp` 通过 `VIDIOC_G_FMT` 回读实际格式并分配缓冲；WebRTC 初始化、编码器输入、H.264 SPS 和 peer metadata 使用同一组宽高。
+- 默认编码配置：30 fps、6 Mbps，网页可调码率与 GOP。
+
+## 构建
+
+需要 ESP-IDF 5.5。下面的命令各自使用独立构建目录和 sdkconfig，不会改动根目录已有的 `sdkconfig`。
+
+```powershell
+# 单板（默认）
+idf.py -B build_single -D SDKCONFIG=build_single/sdkconfig `
+  -D SDKCONFIG_DEFAULTS=sdkconfig.defaults build
+
+# 双板 A：192.168.4.10
+idf.py -B build_dual_a -D SDKCONFIG=build_dual_a/sdkconfig `
+  -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.dual_a.defaults" build
+
+# 双板 B：192.168.4.11
+idf.py -B build_dual_b -D SDKCONFIG=build_dual_b/sdkconfig `
+  -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.dual_b.defaults" build
+```
+
+模式定义在 `main/Kconfig.projbuild`，也可以在 `idf.py menuconfig` 的 **RainBotRTC board configuration → Board mode** 中重新选择。
+
+### C5 路由器（仅双板需要）
+
+```powershell
+Set-Location C5_Router
+idf.py -B ../build_c5_router -D SDKCONFIG=../build_c5_router/sdkconfig `
+  -D SDKCONFIG_DEFAULTS=sdkconfig.defaults build
 ```
 
 ## 硬件清单
 
-| 器件 | 数量 | 说明 |
-|------|------|------|
-| ESP32-P4 + C5 核心板 | ×2 | 主控 + 协处理器 (SDIO) |
-| OV5647 MIPI-CSI 摄像头 | ×2 | 5MP |
-| ESP32-C5 开发板 | ×1 | 独立路由器 |
-| 5.8GHz IPEX 天线 | ×3 | 每块板一根 |
-
-## 开发历史
-
-- ✅ 单摄像头 AP 模式稳定
-- ❌ 单 P4 双 peer （CAM2）→ DRAM 不足/DMA 冲突
-- ❌ P4 AP + P4 STA 直连 → C5 STA-UDP 不通
-- ✅ 独立 C5 路由器 + 双 P4 STA → 稳定双路
-
+| 器件 | 单板 | 双板 |
+|---|---:|---:|
+| ESP32-P4 + C5 核心板 | ×1 | ×2 |
+| OV5647 MIPI-CSI 摄像头 | ×1 | ×2 |
+| ESP32-C5 独立开发板（C5_Router） | — | ×1 |
+| 5.8 GHz IPEX 天线 | ×1 | ×3 |
